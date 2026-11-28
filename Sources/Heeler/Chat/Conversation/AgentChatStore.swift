@@ -40,6 +40,7 @@ struct AgentChatSource: Sendable {
     var picks: ChatPickIO?
     /// Notifies listeners when an Antigravity CLI chat binds or resolves its root conversation.
     var onAgyConversationBound: (@MainActor @Sendable (_ root: String?, _ rootID: String?) -> Void)? = nil
+    var onProcessSessionBound: (@MainActor @Sendable (_ session: AgentSessionInfo, _ coreScope: String?) -> Void)? = nil
     /// Notifies listeners when live non-stale Background Work starts or stops holding active pace.
     var onRunningBackgroundWorkChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
     /// Notifies listeners when a Chat becomes visible so in-flight background
@@ -227,6 +228,7 @@ final class AgentChatStore {
         case automatic
         /// The user: Load Earlier Messages or Retry.
         case user
+        case send
     }
 
     let agentID: ConsoleAgent.ID
@@ -435,6 +437,19 @@ final class AgentChatStore {
         }
     }
 
+    private func readRexRecord() async -> ChatConversationSnapshot? {
+        guard let engine, let followed else { return nil }
+        let snapshot = await engine.poll(context: projectionContext)
+        guard case .following(let file) = snapshot.phase, snapshot.readFailure == nil,
+              !snapshot.isFromCache, !snapshot.hasUnreadRecords, snapshot.readOffset > 0 else { return nil }
+        // A JSONL writer can append a result while the card is open, or leave its newest line incomplete.
+        let end = try? await source.files.read(.init(path: file, offset: snapshot.readOffset - 1, maxBytes: 2))
+        guard end?.length == snapshot.readOffset, end?.data == Data([0x0a]),
+              !Task.isCancelled, engine === self.engine, self.followed?.namesSameSession(as: followed) == true
+        else { return nil }
+        return snapshot
+    }
+
     /// A Rex Stop is addressed to the independently bound conversation and
     /// its open recorded turn. A manual pick can show either of two rollouts
     /// the same process is holding, while Esc always goes to its current one.
@@ -553,6 +568,7 @@ final class AgentChatStore {
     /// A page above the oldest message shown that waits for the loop, by
     /// who asked for it.
     @ObservationIgnored private var olderRequest: OlderRequest?
+    @ObservationIgnored private var sendReadBackStart: (layout: Int, windowStart: UInt64)?
     /// A long request for older history takes turns with looking for what
     /// the Agent writes, so the newest rows never wait for the oldest.
     @ObservationIgnored private var pollsBeforeNextOlderPage = false
@@ -733,7 +749,7 @@ final class AgentChatStore {
         thumbnails = ChatImageThumbnails(source: .init(files: source.files, kept: keptFiles))
         self.timing = timing
         self.now = now
-        let resolution: ConversationReference.Resolution = program.pinsComposerToSession && source.sessionEvidence != nil
+        let resolution: ConversationReference.Resolution = source.sessionEvidence != nil
             ? .noSession : ConversationReference.resolve(agent.agentSession)
         self.resolution = resolution
         conversation = ChatConversationSnapshot()
@@ -744,16 +760,10 @@ final class AgentChatStore {
                 return (session, self.independentInputSession())
             }
             blocked.readRexRequests = { [weak self] in
-                guard let self, let engine, let followed else { return nil }
-                let snapshot = await engine.poll(context: projectionContext)
-                guard case .following(let file) = snapshot.phase, snapshot.readFailure == nil,
-                      !snapshot.isFromCache, !snapshot.hasUnreadRecords, snapshot.readOffset > 0 else { return nil }
-                // A JSONL writer can append a result while the card is open, or leave its newest line incomplete.
-                let end = try? await source.files.read(.init(path: file, offset: snapshot.readOffset - 1, maxBytes: 2))
-                guard end?.length == snapshot.readOffset, end?.data == Data([0x0a]),
-                      !Task.isCancelled, engine === self.engine, self.followed?.namesSameSession(as: followed) == true
-                else { return nil }
-                return snapshot.transcript.pendingRequests
+                await self?.readRexRecord()?.transcript.pendingRequests
+            }
+            blocked.readRexRecordEnd = { [weak self] in
+                await self?.readRexRecord()?.readOffset
             }
         }
         if program.pinsComposerToSession {
@@ -1310,16 +1320,14 @@ final class AgentChatStore {
         // handed over again is no report: OpenCode changes its conversation
         // without a status change, so the Console's record can be older than
         // the answer herdr gave Chat (`checkStartScreen`).
-        let checksDroidProcess = program.pinsComposerToSession && source.sessionEvidence != nil
-        let bindingReturned = !checksDroidProcess && isAwaitingSession && staleSession == nil && reported != .noSession
+        let checksProcess = source.sessionEvidence != nil
+        let bindingReturned = !checksProcess && isAwaitingSession && staleSession == nil && reported != .noSession
         let previous = ChatAgentActivity(agent.status)
         agent = next
-        // A program started again in the pane changes its status or
-        // session, which is when its launch may have changed.
         if statusChanged || sessionChanged || identityChanged { needsLaunchCheck = true }
         if sessionChanged || identityChanged || bindingReturned {
             sessionRecordRevision += 1
-            if checksDroidProcess {
+            if checksProcess {
                 if identityChanged { adopt(.noSession, replacingAgent: true) }
                 sessionEvidenceMayHaveChanged()
             } else {
@@ -1459,6 +1467,7 @@ final class AgentChatStore {
             if !snapshot.hasUnreadRecords { readToEndStartedAt = readStart }
         }
         matchSends()
+        if startSendReadBack() { matchSends() }
         // Persist the transcript before optional journal requests can wait
         // on an unavailable connection.
         await engine.save()
@@ -1810,6 +1819,7 @@ final class AgentChatStore {
                 movedSinceDraft = true
                 draftAtMove = composerDraft
             }
+            reportBoundProcessSession(sessionID: sessionID)
             if program == .agy {
                 source.onAgyConversationBound?(
                     evidenceRoot ?? transcriptRoot,
@@ -1818,6 +1828,9 @@ final class AgentChatStore {
         case .picked(let sessionID, let transcriptRoot):
             followsPick = true
             adoptBinding(sessionID: sessionID, transcriptRoot: transcriptRoot, directory: nil)
+            if !source.requiresIndependentInputSession {
+                reportBoundProcessSession(sessionID: sessionID)
+            }
             if program == .agy {
                 source.onAgyConversationBound?(
                     evidenceRoot ?? transcriptRoot,
@@ -2140,6 +2153,7 @@ final class AgentChatStore {
         appliedRevision = nil
         claimedImageRevision = 0
         olderRequest = nil
+        sendReadBackStart = nil
         pollsBeforeNextOlderPage = false
         needsRelocate = false
         nextOpen = nil
@@ -2189,9 +2203,26 @@ final class AgentChatStore {
         if conversation != next { conversation = next }
     }
 
+    private func reportBoundProcessSession(sessionID: String) {
+        guard let onBound = source.onProcessSessionBound else { return }
+        let resolvedID = followed?.sessionID ?? sessionID
+        let naming = program.sessionNaming
+        let kind: AgentSessionRefKind =
+            naming.acceptsTranscriptPath && resolvedID.hasPrefix("/") ? .path : .id
+        let info = AgentSessionInfo(
+            agent: naming.agent, kind: kind, source: naming.source, value: resolvedID)
+        guard case .bound(let reference) = ConversationReference.resolve(info),
+            reference.program == program
+        else { return }
+        onBound(info, transcriptCacheScope)
+    }
+
     private var transcriptCacheScope: String? {
         guard program == .devin, let evidenceRoot else { return source.coreScope }
-        return (source.coreScope ?? "") + "/devin-store:" + evidenceRoot
+        let base = source.coreScope.map { scope in
+            scope.range(of: "/devin-store:").map { String(scope[..<$0.lowerBound]) } ?? scope
+        } ?? ""
+        return base + "/devin-store:" + evidenceRoot
     }
 
     private func makeEngine(_ reference: ConversationReference) -> ChatConversationEngine {
@@ -2353,7 +2384,9 @@ final class AgentChatStore {
             switch sendStatuses[send.id] {
             case .misdirected?: missing = true
             case .awaiting?, .overdue?:
-                let isInReadWindow = send.layout == conversation.layoutGeneration || conversation.readsFromStart
+                let isInReadWindow =
+                    conversation.readsFromStart
+                    || (send.layout == conversation.layoutGeneration && !isAboveWindow(send))
                 missing = missing || (!send.mayNotHaveGone && isInReadWindow)
             default: break
             }
@@ -2461,7 +2494,7 @@ final class AgentChatStore {
         let name = program.chatName
         if followed != shown {
             return String(
-                localized: "herdr now reports another \(name) conversation for this Agent. Chat is switching to it; check it, then send again.")
+                localized: "Herdr now reports another \(name) conversation for this Agent. Chat is switching to it; check it, then send again.")
         }
         if program == .droid {
             guard fresh.kind == program.rawValue, let shown,
@@ -2630,7 +2663,10 @@ final class AgentChatStore {
         {
             sessionConcern = nil
         }
-        blocked.update(transcript: next.transcript)
+        let recordEnd: UInt64? =
+            if case .following = next.phase, snapshot.readFailure == nil, !next.isFromCache, !next.hasUnreadRecords,
+               next.readOffset > 0 { next.readOffset } else { nil }
+        blocked.update(transcript: next.transcript, recordEnd: recordEnd)
         if program == .agy, !hasUnresolvedAgySession, case .following(let path) = next.phase,
             let rootID = AgyTranscriptLocator.sessionID(ofTranscript: path)
         {
@@ -2918,6 +2954,35 @@ final class AgentChatStore {
         }
     }
 
+    private func isAboveWindow(_ send: TrackedSend) -> Bool {
+        guard !source.adapter.readsByQuery, send.generation == conversationGeneration,
+            send.layout == conversation.layoutGeneration, let windowStart = conversation.windowStart
+        else { return false }
+        return send.floor < windowStart
+    }
+
+    private func isWithinSendReadBack(_ send: TrackedSend) -> Bool {
+        guard isAboveWindow(send), let windowStart = conversation.windowStart else { return false }
+        return windowStart - send.floor <= UInt64(source.adapter.limits.sendReadBack)
+    }
+
+    private func startSendReadBack() -> Bool {
+        guard isVisible, olderRequest == nil, case .following = conversation.phase, conversation.older == .available,
+            let windowStart = conversation.windowStart
+        else { return false }
+        let layout = conversation.layoutGeneration
+        if let start = sendReadBackStart, start.layout == layout, start.windowStart <= windowStart { return false }
+        let wanted = sends.contains { send in
+            guard send.deliveredAt != nil, !send.isOrphan, isWithinSendReadBack(send) else { return false }
+            return sendStatuses[send.id] == .awaiting || sendStatuses[send.id] == .overdue
+        }
+        guard wanted else { return false }
+        sendReadBackStart = (layout, windowStart)
+        olderRequest = .send
+        conversation.older = .loading
+        return true
+    }
+
     private func scheduleNextOpen(after snapshot: ChatConversationSnapshot) {
         switch snapshot.phase {
         case .following, .unavailable(.awaitingFirstMessage):
@@ -3145,7 +3210,7 @@ final class AgentChatStore {
                 // compaction, it never ran, whatever the screen read found.
                 statuses[send.id] = .abandoned
             } else if isUnwritten || echoClock(for: send, at: date) < timing.echoTimeout
-                || awaitsCompaction(send, at: date)
+                || awaitsCompaction(send, at: date) || (olderRequest == .send && isWithinSendReadBack(send))
             {
                 statuses[send.id] = .awaiting
             } else if send.generation == conversationGeneration {

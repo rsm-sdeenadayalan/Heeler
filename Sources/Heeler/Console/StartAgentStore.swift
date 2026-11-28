@@ -695,19 +695,23 @@ final class StartAgentStore {
     /// defined by landing in the origin agent's directory, and a worktree
     /// launch lands in a brand-new checkout instead — the two cannot both
     /// hold, so the origin flow drops the option rather than silently
-    /// ignoring the requested directory. New Workspace likewise has no
-    /// source Workspace to branch from.
+    /// ignoring the requested directory.
     var offersWorktree: Bool {
-        origin == nil && launchTarget == .existingWorkspace
+        origin == nil
             && (selectedHost?.capabilities.worktrees != false
                 || selectedHostID.map(offersConnectedWorktrees) == true)
     }
 
-    /// A herdr-core Host, and a tmux Host, have no generated branch: Heeler makes
-    /// the Worktree on the branch the user names, from the Workspace's HEAD
-    /// (ADR 0032, ADR 0045).
-    var worktreeNeedsBranch: Bool {
-        selectedHost?.serverKind == .herdrCore || selectedHost?.serverKind == .tmux || selectedHost?.serverKind == .rex
+    var canStartInNewWorktree: Bool {
+        switch launchTarget {
+        case .existingWorkspace: selectedWorkspaceID != nil
+        case .newWorkspace: worktreeSourceDirectory != nil
+        }
+    }
+
+    private var worktreeSourceDirectory: String? {
+        guard launchTarget == .newWorkspace else { return nil }
+        return Self.nonEmptyTrimmed(newWorkspaceDirectory)
     }
 
     /// Whether the form asks for Workspace and tab names. Its Agent name is
@@ -831,13 +835,7 @@ final class StartAgentStore {
             && nameErrorMessage == nil
             && hasCompleteAgentChoice
             && worktreeBranchErrorMessage == nil
-            && !isMissingNeededBranch
             && state != .starting
-    }
-
-    private var isMissingNeededBranch: Bool {
-        offersWorktree && startsInNewWorktree && worktreeNeedsBranch
-            && Self.nonEmptyTrimmed(worktreeBranch) == nil
     }
 
     /// A Template goes through no shell, so it stays open when discovery failed.
@@ -928,7 +926,6 @@ final class StartAgentStore {
             let hostID = discoveryHostID,
             let launch = pendingLaunch,
             worktreeBranchErrorMessage == nil,
-            !isMissingNeededBranch,
             nameErrorMessage == nil
         else { return }
         let preset = selectedPreset
@@ -1018,7 +1015,8 @@ final class StartAgentStore {
                     state = .editing
                     return
                 }
-                destination = .newWorktree(WorktreeSpec(branch: spec.branch, base: commit))
+                destination = .newWorktree(
+                    WorktreeSpec(branch: spec.branch, base: commit, sourceDirectory: spec.sourceDirectory))
             } catch let failure as GitHubWorktreeStartFailure {
                 state = .failed(failure.message)
                 return
@@ -1028,9 +1026,21 @@ final class StartAgentStore {
                 return
             }
         }
+        if case .newWorktree(let spec) = destination,
+            spec.branch == nil,
+            selectedHost?.serverKind != .herdrTUI
+        {
+            destination = .newWorktree(
+                WorktreeSpec(
+                    branch: "worktree/" + generateWorktreeBranch(),
+                    base: spec.base,
+                    sourceDirectory: spec.sourceDirectory))
+        }
         let workspaceID: String?
         switch destination {
         case .newWorkspace:
+            workspaceID = nil
+        case .newWorktree(let spec) where spec.sourceDirectory != nil:
             workspaceID = nil
         case .existingWorkspace, .newWorktree:
             workspaceID = target.workspaceID
@@ -1063,11 +1073,7 @@ final class StartAgentStore {
             if origin == nil {
                 recents.rememberHost(hostID)
             }
-            if case .newWorkspace = destination {
-                recents.rememberWorkspace(agent.workspaceID, for: hostID)
-            } else if let workspaceID {
-                recents.rememberWorkspace(workspaceID, for: hostID)
-            }
+            recents.rememberWorkspace(workspaceID ?? agent.workspaceID, for: hostID)
             if case .kind(let kind, _, _) = launch {
                 recents.rememberAgentKind(kind)
                 if let preset {
@@ -1117,16 +1123,22 @@ final class StartAgentStore {
         case .existingWorkspace:
             guard selectedWorkspaceID != nil else { return nil }
             if offersWorktree && startsInNewWorktree {
-                // Following an item, `submit()` fetches the base.
                 return .newWorktree(
                     WorktreeSpec(
                         branch: Self.nonEmptyTrimmed(worktreeBranch),
-                        base: worktreeNeedsBranch || followsGitHubItem ? nil : Self.nonEmptyTrimmed(worktreeBase)))
+                        base: followsGitHubItem ? nil : Self.nonEmptyTrimmed(worktreeBase)))
             }
             return .existingWorkspace
         case .newWorkspace:
             guard let directory = Self.nonEmptyTrimmed(newWorkspaceDirectory) else {
                 return nil
+            }
+            if offersWorktree && startsInNewWorktree, let source = worktreeSourceDirectory {
+                return .newWorktree(
+                    WorktreeSpec(
+                        branch: Self.nonEmptyTrimmed(worktreeBranch),
+                        base: followsGitHubItem ? nil : Self.nonEmptyTrimmed(worktreeBase),
+                        sourceDirectory: source))
             }
             return .newWorkspace(
                 NewWorkspaceSpec(
@@ -1408,14 +1420,14 @@ final class StartAgentStore {
             // Kind captured at submit, not the picker after await. Discovery
             // does not prove herdr supports Muse (#289); keep the server
             // reason and tell the user how to recover.
-            String(localized: "herdr rejected the command: \(apiError.message). Update herdr on this Host to v0.9.0 or later for Muse support, or choose another supported Agent.")
+            String(localized: "Herdr rejected the command: \(apiError.message). Update Herdr on this Host to v0.9.0 or later for Muse support, or choose another supported Agent.")
         case let apiError as HerdrAPIError where apiError.isCanonicalModeRefusal:
             // The Transport resends this refusal for its whole shell-readiness
             // wait, so it lands here only once that wait ran out; "10 seconds"
             // mirrors `HeelerSSHTransport.shellReadinessBudget`.
-            String(localized: "The Host's shell didn't accept a launch command this long within 10 seconds. On a Mac, herdr accepts at most 1,024 bytes until the shell's line editor starts, and some shells, such as dash, never start one. Shorten the arguments and try again.")
+            String(localized: "The Host's shell didn't accept a launch command this long within 10 seconds. On a Mac, Herdr accepts at most 1,024 bytes until the shell's line editor starts, and some shells, such as dash, never start one. Shorten the arguments and try again.")
         case let apiError as HerdrAPIError:
-            String(localized: "herdr rejected the command: \(apiError.message)")
+            String(localized: "Herdr rejected the command: \(apiError.message)")
         default:
             ownWords(of: error) ?? String(localized: "Starting the agent failed: \(String(describing: error))")
         }

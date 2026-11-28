@@ -59,14 +59,11 @@ struct AgentUsageDashboard: View {
     /// An iPad's detail column lays the page out in two columns when it
     /// has the width for them.
     var allowsColumns = false
-    /// Hosts has Hosts, and only Rex Servers are on: there is no Host to add,
-    /// only none that reports Usage.
-    var hasOnlyRexServersOn = false
 
     init(
         entries: [AgentUsageHostEntry], scopeHostID: Binding<Host.ID?>, metric: Binding<AgentUsageMetric>,
         showsLimits: Binding<Bool> = .constant(false), limitsRequested: Binding<Bool> = .constant(false),
-        allowsColumns: Bool = false, hasOnlyRexServersOn: Bool = false
+        allowsColumns: Bool = false
     ) {
         self.entries = entries
         _scopeHostID = scopeHostID
@@ -74,7 +71,6 @@ struct AgentUsageDashboard: View {
         _showsLimits = showsLimits
         _limitsRequested = limitsRequested
         self.allowsColumns = allowsColumns
-        self.hasOnlyRexServersOn = hasOnlyRexServersOn
     }
 
     @State private var range = AgentUsageRange.last30Days
@@ -90,6 +86,7 @@ struct AgentUsageDashboard: View {
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.usageConsole) private var usageConsole
 
     private var scopedEntries: [AgentUsageHostEntry] {
         guard let scopeHostID else { return entries }
@@ -100,7 +97,7 @@ struct AgentUsageDashboard: View {
         let scope = AgentUsageScope(readings: scopedEntries.map(\.reading))
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if isWide && showsLimits {
+                if isWide && showsLimits && !entries.isEmpty {
                     AgentUsageLimitsPage(entries: scopedEntries) {
                         showsLimits = false
                     }
@@ -127,8 +124,12 @@ struct AgentUsageDashboard: View {
                     }
                     .disabled(scope.refreshing)
                 }
+                if showsLimits && usageConsole != nil {
+                    ToolbarItem(placement: .topBarTrailing) { AgentUsageSettingsButton() }
+                }
             }
         }
+        .modifier(AgentUsageSettingsDestinations())
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .modifier(AgentUsageSubtitle(scope: scope))
         // Every Host polls while the page is on screen: the scope menu and
@@ -783,8 +784,15 @@ struct AgentUsageDashboard: View {
 
     private func message(_ scope: AgentUsageScope) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if entries.isEmpty, hasOnlyRexServersOn {
-                Text("Usage comes from herdr and tmux Servers. Rex Servers report none.")
+            if entries.isEmpty, usageConsole?.everyUsageHostIsOff == true {
+                Text("Usage is off for every Host.")
+                NavigationLink(value: AgentUsageSettingsRoute.usage) {
+                    HStack(spacing: 4) {
+                        Text("Usage Settings")
+                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(.tint)
             } else if entries.isEmpty {
                 Text("Add a Host to read its Usage.")
             } else if let entry = scopedEntries.first, scopedEntries.count == 1, entry.isConnected {

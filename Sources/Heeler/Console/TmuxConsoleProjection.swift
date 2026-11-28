@@ -88,6 +88,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     private var launchSessions: [String: String] = [:]
     private(set) var pickRemoval: Task<Void, Never>?
     private var chatTypings: [String: TmuxChatTyping] = [:]
+    private var titleRenameTokens: [String: String] = [:]
     /// The Panes New Agent just opened, each watched until its program shows
     /// running, tmux closes the Pane, or New Agent stops waiting.
     private var launchWatches: [String: Task<Void, Never>] = [:]
@@ -371,6 +372,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
             pickLabelsBetweenSnapshots = [:]
             launchSessions = [:]
             chatTypings = [:]
+            titleRenameTokens = [:]
             inventory = nil
             endLaunchWatches()
         }
@@ -392,6 +394,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         agentsByPane = [:]
         statusExplanations = [:]
         leakedEnvironmentNames = []
+        titleRenameTokens = [:]
     }
 
     /// Each snapshot is the whole inventory, so nothing is carried over. Its
@@ -567,7 +570,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     // MARK: Launches, rename and close
 
     private var unavailable: TransportError {
-        .hostFeatureUnavailable(feature: String(localized: "This action on a tmux Host"))
+        .hostFeatureUnavailable(feature: String(localized: "This action on a Tmux Host"))
     }
 
     /// Through the user's interactive shell, as a herdr-core Host does, so the
@@ -618,7 +621,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     func startAgentInNewWorktree(
         _ request: AgentLaunchRequest, worktree: WorktreeSpec
     ) async throws -> Agent {
-        let directory = try sourceDirectory(for: request)
+        let directory = try worktree.sourceDirectory ?? sourceDirectory(for: request)
         let server = try await launchServer()
         let hooks = await hookSettings(for: request)
         let created = try await worktreeGit().create(
@@ -640,7 +643,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
             throw WorktreeAgentStartFailure(
                 checkoutPath: created.path,
                 underlying: TransportError.malformedResponse(
-                    String(localized: "tmux: The command printed no session.")))
+                    String(localized: "Tmux: The command printed no session.")))
         }
         do {
             _ = try await perform(
@@ -759,7 +762,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         switch String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
         case "heeler-moved": return paneID
         case "heeler-shared-window":
-            throw TransportError.malformedResponse(String(localized: "This Tab has one Pane and is linked to multiple Workspaces. Move its window link in tmux."))
+            throw TransportError.malformedResponse(String(localized: "This Tab has one Pane and is linked to multiple Workspaces. Move its window link in Tmux."))
         default: throw TransportError.tmuxPaneGone
         }
     }
@@ -915,7 +918,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
             }
         }
         throw lastDuplicate
-            ?? TransportError.malformedResponse(String(localized: "tmux: The session name is already taken."))
+            ?? TransportError.malformedResponse(String(localized: "Tmux: The session name is already taken."))
     }
 
     /// Whether tmux has closed `pane`. Only tmux refusing to find it says so;
@@ -1258,7 +1261,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         case .startTmuxOnMac: .tmuxStartOnMac
         case .serverNotRunning: .tmuxServerNotRunning(socketName: host.tmuxSocketName)
         case .missingTarget:
-            .malformedResponse(String(localized: "tmux: A launch needs a directory."))
+            .malformedResponse(String(localized: "Tmux: A launch needs a directory."))
         }
     }
 
@@ -1272,9 +1275,9 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .last { !$0.isEmpty }
             if let detail {
-                throw TransportError.malformedResponse(String(localized: "tmux: \(detail)"))
+                throw TransportError.malformedResponse(String(localized: "Tmux: \(detail)"))
             }
-            throw TransportError.malformedResponse(String(localized: "tmux: The command failed."))
+            throw TransportError.malformedResponse(String(localized: "Tmux: The command failed."))
         }
         return result
     }
@@ -1282,7 +1285,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     private func created(_ command: TmuxLaunch.Command) async throws -> TmuxLaunch.Created {
         let result = try await perform(command)
         guard let created = TmuxLaunch.created(from: result.stdout) else {
-            throw TransportError.malformedResponse(String(localized: "tmux: The command printed no pane."))
+            throw TransportError.malformedResponse(String(localized: "Tmux: The command printed no pane."))
         }
         return created
     }
@@ -1290,6 +1293,94 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     func agentInfo(paneID: String) async throws -> Agent { throw unavailable }
     func processInfo(paneID: String) async throws -> PaneProcessInfo { throw unavailable }
     func promptAgent(_ params: AgentPromptParams) async throws -> Agent { throw unavailable }
+
+    func titleRenameSessionToken(paneID: String) -> String? {
+        titleRenameTokens[paneID]
+    }
+
+    func titleRenameAgentInfo(paneID: String) async throws -> Agent {
+        guard !isAwaitingSnapshot, let activeServer = server else {
+            throw TransportError.tmuxServerGone
+        }
+        async let foregroundRead = readPaneForeground(paneID)
+        async let titleRead = readPaneTitle(paneID, on: activeServer)
+        let foreground = try await foregroundRead
+        let paneTitle = try await titleRead
+        guard server?.instance == activeServer.instance else {
+            throw TransportError.tmuxServerGone
+        }
+        let sample: TmuxPaneForeground.Sample
+        switch foreground {
+        case .live(let live):
+            sample = live
+        case .serverNotRunning:
+            throw TransportError.tmuxServerGone
+        case .paneGone, .dead:
+            throw TransportError.tmuxPaneGone
+        }
+        guard sample.instance == activeServer.instance,
+            let kind = TmuxAgentRule.agentKind(in: sample.pane),
+            let foregroundPID = sample.foregroundPID
+        else {
+            throw AgentTitleRenameError(
+                message: String(localized: "The Agent is no longer running in this Pane."),
+                confirmedFailure: true)
+        }
+        let programStatus = TmuxProgramStatus(option: sample.pane.status)
+        var turnState = memory.tmuxTurnStates(for: host.id)[paneID] ?? TmuxTurnState()
+        turnState.noteSample(programStatus, kind: kind, isShown: shownAgents.contains(paneID))
+        let liveStatus = turnState.agentStatus
+        let listed = agentsByPane[paneID]?.agent
+        let workspaceID = listed?.workspaceID ?? sample.pane.sessionID
+        let tabID = listed?.tabID ?? sample.pane.windowID
+        let terminalTitle = paneTitle.isEmpty ? nil : paneTitle
+        let stripped = terminalTitle.map(TerminalTitleGlyphs.strip).flatMap { $0.isEmpty ? nil : $0 }
+        titleRenameTokens[paneID] =
+            "tmux:\(sample.instance.id):\(foregroundPID):\(kind):\(sample.pane.agentSession):\(sample.pane.chatPick)"
+        return Agent(
+            terminalID: sample.pane.paneID,
+            kind: kind,
+            title: stripped ?? "",
+            status: liveStatus,
+            workspaceID: workspaceID,
+            tabID: tabID,
+            paneID: sample.pane.paneID,
+            cwd: sample.pane.path,
+            revision: 0,
+            name: sample.pane.namedProgram == kind ? sample.pane.managementName : nil,
+            terminalTitle: terminalTitle,
+            terminalTitleStripped: stripped,
+            foregroundCwd: sample.pane.path.isEmpty ? nil : sample.pane.path)
+    }
+
+    func titleRenamePrompt(_ text: String, paneID: String) async throws {
+        let corePin = TerminalCorePin(joined: inventoryCore)
+        let sender = TmuxComposerSend(
+            paneID: paneID,
+            projection: { [weak self] in self },
+            corePin: corePin,
+            clock: sendClock)
+        let outcome = await sender.send(text, route: .chat, attach: nil)
+        if let error = AgentTitleRenameError.fromCheckedSend(outcome) {
+            throw error
+        }
+    }
+
+    private func readPaneTitle(_ paneID: String, on activeServer: TmuxServerStatus) async throws -> String {
+        let command = TmuxLaunch.checked(
+            target: paneID,
+            instance: activeServer.instance,
+            condition: "#{&&:#{==:#{pane_id},\(paneID)},#{==:#{pane_dead},0}}",
+            commands: [["display-message", "-p", "-t", paneID, "#{q:pane_title} ."]],
+            paths: activeServer.paths)
+        let result = try await perform(command)
+        guard let decoded = TmuxQuotedField.decodeLine(result.stdout, count: 1),
+            let title = decoded.first
+        else {
+            throw TransportError.tmuxPaneGone
+        }
+        return title
+    }
 
     func readAgentScreen(_ paneID: String) async throws -> ANSIScreen {
         try await chatTyping(at: paneID).readScreen()
@@ -1338,12 +1429,12 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .last { !$0.isEmpty }
             if let detail {
-                throw TransportError.malformedResponse(String(localized: "tmux: \(detail)"))
+                throw TransportError.malformedResponse(String(localized: "Tmux: \(detail)"))
             }
-            throw TransportError.malformedResponse(String(localized: "tmux: The command failed."))
+            throw TransportError.malformedResponse(String(localized: "Tmux: The command failed."))
         }
         guard let captured = TmuxLaunch.capturedPaneScreen(from: result.stdout) else {
-            throw TransportError.malformedResponse(String(localized: "tmux: The Pane's screen could not be read."))
+            throw TransportError.malformedResponse(String(localized: "Tmux: The Pane's screen could not be read."))
         }
         if let pin, !pin.admits(captured.instance.id) {
             throw TransportError.tmuxServerGone
@@ -1494,7 +1585,16 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     }
 
     func modelContextWindowResolver() -> ModelContextWindowResolver {
-        { _ in nil }
+        let session = session
+        return { selector in
+            guard let command = AgentModelProbe.command(selector: selector) else { return nil }
+            let script = Data("LC_ALL=C \(command)\n".utf8)
+            let result = try await session.withTransport { transport in
+                try await transport.runTmuxScript(script, throughLoginShell: false)
+            }
+            guard result.exitStatus == 0 else { return nil }
+            return AgentModelProbe.contextWindow(in: result.stdout, selector: selector)
+        }
     }
 
     // MARK: Process-bound Chat (ADRs 0034, 0044 and 0046)
@@ -1703,7 +1803,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
             if detail.contains("can't find pane") { throw TransportError.tmuxPaneGone }
             if detail.contains("no server running") { throw TransportError.tmuxServerGone }
             throw TransportError.malformedResponse(
-                detail.isEmpty ? String(localized: "tmux: The command failed.") : detail)
+                detail.isEmpty ? String(localized: "Tmux: The command failed.") : detail)
         }
         guard TmuxLaunch.serverInstanceMatches(activeServer.instance, stdout: result.stdout) else {
             throw TransportError.tmuxServerGone

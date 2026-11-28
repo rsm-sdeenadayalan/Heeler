@@ -141,7 +141,7 @@ struct HostOnboardingView: View {
             }
             HerdrCoreStartSection(store: store)
             if let coreEnvironmentNotice {
-                HerdrCoreEnvironmentSection(notice: coreEnvironmentNotice)
+                HerdrCoreEnvironmentSection(notice: coreEnvironmentNotice, serverKind: store.host.serverKind)
             }
             if let harnessEdits {
                 HarnessConfigEditsSection(console: harnessEdits, hostID: store.host.id)
@@ -231,7 +231,8 @@ struct HostOnboardingView: View {
         .onChange(of: HostOnboardingCoreFollow.reading(connectionStatus)) { _, reading in
             let action = HostOnboardingCoreFollow.action(
                 afterConsoleReads: reading, serverKind: store.host.serverKind, phase: store.phase,
-                coreStart: store.coreStart, reportPassed: store.report == .allPassed,
+                coreStart: store.tmuxStart == .running ? .running : store.coreStart,
+                reportPassed: store.report == .allPassed,
                 offersStart: store.coreStartOffer != nil || store.isWaitingForTmuxServer)
             if action == .runChecks { Task { await store.runChecks() } }
         }
@@ -299,8 +300,8 @@ struct HostOnboardingView: View {
                 // newer than this build is usable, just not fully known.
                 Text(
                     info.exceedsGeneratedProtocol
-                        ? String(localized: "herdr \(info.version) · protocol \(info.protocolVersion) — newer than this app was built against, so features added after protocol \(HeelerSSHTransport.generatedProtocolVersion) may be unavailable.")
-                        : String(localized: "herdr \(info.version) · protocol \(info.protocolVersion)"))
+                        ? String(localized: "Herdr \(info.version) · protocol \(info.protocolVersion) — newer than this app was built against, so features added after protocol \(HeelerSSHTransport.generatedProtocolVersion) may be unavailable.")
+                        : String(localized: "Herdr \(info.version) · protocol \(info.protocolVersion)"))
             } else if store.serverKindSummary != store.host.serverKind.displayName {
                 // A core's or tmux's version, once the checks have read it.
                 Text(store.serverKindSummary)
@@ -376,8 +377,8 @@ struct HostOnboardingView: View {
     @ViewBuilder
     private var herdrEndpointRows: some View {
         if let herdrEndpoint = store.host.herdrEndpoint {
-            LabeledContent("herdr Socket", value: herdrEndpoint.socketPath)
-            LabeledContent("herdr Launcher", value: herdrEndpoint.executablePath)
+            LabeledContent("Herdr Socket", value: herdrEndpoint.socketPath)
+            LabeledContent("Herdr Launcher", value: herdrEndpoint.executablePath)
         }
     }
 
@@ -425,7 +426,7 @@ struct HostOnboardingView: View {
                     Button("Run Checks Again") {
                         Task { await store.runChecks() }
                     }
-                    .disabled(store.pluginAction == .running || store.coreStart == .running)
+                    .disabled(store.pluginAction == .running || store.coreStart == .running || store.tmuxStart == .running)
                 }
             }
             .font(.subheadline)
