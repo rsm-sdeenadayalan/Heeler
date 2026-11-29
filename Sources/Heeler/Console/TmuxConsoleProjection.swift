@@ -92,8 +92,13 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     /// The Panes New Agent just opened, each watched until its program shows
     /// running, tmux closes the Pane, or New Agent stops waiting.
     private var launchWatches: [String: Task<Void, Never>] = [:]
-    /// Watched Panes tmux closed before their program showed running.
     private var panesEndedAtLaunch: Set<String> = []
+    private struct TerminalReconcileSignature: Equatable {
+        let core: String?
+        let shells: Set<ShellTerminalIdentity>
+        let agents: [String: String]
+    }
+    private var lastReconcileSignature: TerminalReconcileSignature?
 
     /// `onPathsResolved` hears the paths a connection resolved again, after
     /// `host` already carries them.
@@ -153,14 +158,14 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         await session.resume()
     }
 
-    /// One attempt on a stopped session, else a question to the server that
-    /// was answering, as a Herdr TUI Host is re-proved on a foreground return.
+    private static let foregroundRevalidationTimeout: Duration = .seconds(5)
+
     func revalidate() async {
         if case .failed = status {
             beginNewActivation()
             await session.retry()
         } else {
-            await session.revalidate()
+            await session.revalidate(timeout: Self.foregroundRevalidationTimeout)
         }
     }
 
@@ -168,7 +173,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         switch status {
         case .connected:
             await session.revalidate(timeout: TmuxHostSession.networkChangeProbeTimeout)
-        case .reconnecting:
+        case .reconnecting, .connecting:
             beginNewActivation()
             await session.retry()
         default:
@@ -395,6 +400,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         statusExplanations = [:]
         leakedEnvironmentNames = []
         titleRenameTokens = [:]
+        lastReconcileSignature = nil
     }
 
     /// Each snapshot is the whole inventory, so nothing is carried over. Its
@@ -477,20 +483,21 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         }
     }
 
-    /// One look at each Pane's `@heeler-status`. A Pane with no Agent is
-    /// remembered only once it has a turn to forget, so a shell costs nothing.
     private func noteTurns(in inventory: TmuxInventory) {
-        var noted: Set<String> = []
-        let known = memory.tmuxTurnStates(for: host.id)
-        for pane in inventory.panes where noted.insert(pane.paneID).inserted {
-            let status = TmuxProgramStatus(option: pane.status)
-            if let kind = TmuxAgentRule.agentKind(in: pane) {
-                let isShown = shownAgents.contains(pane.paneID)
-                memory.updateTmuxTurnState(of: pane.paneID, for: host.id) {
-                    $0.noteSample(status, kind: kind, isShown: isShown)
+        memory.updateTmuxTurnStates(for: host.id) { states in
+            var noted: Set<String> = []
+            for pane in inventory.panes where noted.insert(pane.paneID).inserted {
+                let status = TmuxProgramStatus(option: pane.status)
+                if let kind = TmuxAgentRule.agentKind(in: pane) {
+                    let isShown = shownAgents.contains(pane.paneID)
+                    var state = states[pane.paneID] ?? TmuxTurnState()
+                    state.noteSample(status, kind: kind, isShown: isShown)
+                    states[pane.paneID] = state
+                } else if states[pane.paneID] != nil || status.turn > 0 {
+                    var state = states[pane.paneID] ?? TmuxTurnState()
+                    state.noteNoAgent(status)
+                    states[pane.paneID] = state
                 }
-            } else if known[pane.paneID] != nil || status.turn > 0 {
-                memory.updateTmuxTurnState(of: pane.paneID, for: host.id) { $0.noteNoAgent(status) }
             }
         }
     }
@@ -505,6 +512,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         for pane in organization.panes {
             rows[pane.paneID]?.gridColumns = pane.width
             rows[pane.paneID]?.gridRows = pane.height
+            rows[pane.paneID]?.tabLabelIsAutomatic = pane.windowRenamesAutomatically
         }
         terminalsByPane = rows
         agentsByPane = agents
@@ -516,17 +524,22 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
                 return HerdrCoreStatusExplanation(pane: pane, agentStatus: status).map { (pane.paneID, $0) }
             })
         workspaces = builder.workspaceRows()
+        let signature = TerminalReconcileSignature(
+            core: inventoryCore,
+            shells: Set(rows.values.lazy.filter { !$0.isAgent }.map {
+                ShellTerminalIdentity(paneID: $0.paneID, tabID: $0.tabID, terminalID: $0.terminalID)
+            }),
+            agents: agents.mapValues(\.agent.terminalID))
         isAwaitingSnapshot = false
-        sidebarRevision &+= 1
+        if lastReconcileSignature != signature {
+            lastReconcileSignature = signature
+            sidebarRevision &+= 1
+        }
     }
 
     func refreshTerminalInventory() async {}
     func refreshSidebarMetadata() async {}
 
-    // MARK: Done per device
-
-    /// Marks each newly shown Agent seen. A turn that ends while one stays
-    /// shown is marked at the look that finds it, so it never reads Done.
     func setShownAgents(_ paneIDs: Set<String>) {
         let opened = paneIDs.subtracting(shownAgents)
         shownAgents = paneIDs
@@ -535,8 +548,10 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         guard !opening.isEmpty else { return }
         let wasDone = doneAgents
         let marksBefore = seenMarks
-        for paneID in opening {
-            memory.updateTmuxTurnState(of: paneID, for: host.id) { $0.markSeen() }
+        memory.updateTmuxTurnStates(for: host.id) { states in
+            for paneID in opening {
+                states[paneID]?.markSeen()
+            }
         }
         reportSeenMarks(ifChangedFrom: marksBefore)
         guard doneAgents != wasDone else { return }
@@ -1302,10 +1317,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         guard !isAwaitingSnapshot, let activeServer = server else {
             throw TransportError.tmuxServerGone
         }
-        async let foregroundRead = readPaneForeground(paneID)
-        async let titleRead = readPaneTitle(paneID, on: activeServer)
-        let foreground = try await foregroundRead
-        let paneTitle = try await titleRead
+        let foreground = try await readPaneForeground(paneID)
         guard server?.instance == activeServer.instance else {
             throw TransportError.tmuxServerGone
         }
@@ -1333,7 +1345,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         let listed = agentsByPane[paneID]?.agent
         let workspaceID = listed?.workspaceID ?? sample.pane.sessionID
         let tabID = listed?.tabID ?? sample.pane.windowID
-        let terminalTitle = paneTitle.isEmpty ? nil : paneTitle
+        let terminalTitle = sample.pane.title.isEmpty ? nil : sample.pane.title
         let stripped = terminalTitle.map(TerminalTitleGlyphs.strip).flatMap { $0.isEmpty ? nil : $0 }
         titleRenameTokens[paneID] =
             "tmux:\(sample.instance.id):\(foregroundPID):\(kind):\(sample.pane.agentSession):\(sample.pane.chatPick)"
@@ -1364,22 +1376,6 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         if let error = AgentTitleRenameError.fromCheckedSend(outcome) {
             throw error
         }
-    }
-
-    private func readPaneTitle(_ paneID: String, on activeServer: TmuxServerStatus) async throws -> String {
-        let command = TmuxLaunch.checked(
-            target: paneID,
-            instance: activeServer.instance,
-            condition: "#{&&:#{==:#{pane_id},\(paneID)},#{==:#{pane_dead},0}}",
-            commands: [["display-message", "-p", "-t", paneID, "#{q:pane_title} ."]],
-            paths: activeServer.paths)
-        let result = try await perform(command)
-        guard let decoded = TmuxQuotedField.decodeLine(result.stdout, count: 1),
-            let title = decoded.first
-        else {
-            throw TransportError.tmuxPaneGone
-        }
-        return title
     }
 
     func readAgentScreen(_ paneID: String) async throws -> ANSIScreen {

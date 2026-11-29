@@ -38,7 +38,7 @@ alias codex='codex --no-daemon'
 
 With the alias, run plain `codex` and `codex resume`: Codex refuses `--no-daemon` given twice.
 
-For Antigravity CLI on a macOS or Linux Rex Host, open **Terminal** for the first message. **Chat** becomes available when Heeler can match the foreground to its official conversation. Use Chat for history, messages, and attachments. Open the same Agent’s Terminal for approval dialogs, commands and Stop.
+For Antigravity CLI on a macOS or Linux Rex Host, open **Terminal** for the first message. **Chat** becomes available when Heeler can match the foreground to its official conversation. While Heeler checks, an Agent you last viewed in Chat stays in Chat and shows that it is looking for the conversation. If no conversation matches, it shows the Terminal. Use Chat for history, messages, and attachments. Open the same Agent’s Terminal for approval dialogs, commands and Stop.
 
 On macOS and Linux, Amp Chat reads and sends messages in the thread selected in that terminal through Heeler’s Amp plugin on Herdr TUI, Herdr Core, Tmux, and Rex Hosts. Use the terminal for attachments, commands, and approvals. See [Amp setup on Rex](rex.md#chat).
 
@@ -122,5 +122,7 @@ Answer in the terminal when Codex asks "Implement this plan?", or to type your o
 ## When the Host is offline
 
 Heeler keeps recent conversations on your device, so you can still read them when the Host can't be reached. Their Agents stay in **Agents** with a **Saved** badge. Tool output and sending come back once the Host connects.
+
+On macOS and Linux Hosts, Herdr Core, Tmux, and Rex included, Heeler also reads each Agent's conversation in the background after it connects, so an Agent you haven't opened on this device gets a saved conversation too. It reads only a conversation it can tell the Agent is in, or one you chose, and reads OpenCode, Amp, and Devin CLI conversations only while their Chat is open. On native Windows Hosts, Heeler doesn't read conversations in the background.
 
 Last checked on 2026-10-25 against Herdr 0.9.5.

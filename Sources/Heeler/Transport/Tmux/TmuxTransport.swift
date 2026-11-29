@@ -66,7 +66,7 @@ protocol TmuxTransport: HostHelperConnection {
     /// once, then again each time something changed. The stream ends when the
     /// server stops answering, and throws when the exec fails or goes silent.
     /// Letting go of the stream closes the exec.
-    func inventory() async throws -> AsyncThrowingStream<TmuxInventory, any Error>
+    func inventory() async throws -> AsyncThrowingStream<TmuxInventoryLoop.Event, any Error>
 
     /// Opens an Attach on `pane` of the server the last `status()` answered
     /// (ADR 0045): a session of Heeler's own holding the Pane's window, with
@@ -293,7 +293,7 @@ actor TmuxSSHTransport: TmuxTransport {
 
     // MARK: Inventory
 
-    func inventory() async throws -> AsyncThrowingStream<TmuxInventory, any Error> {
+    func inventory() async throws -> AsyncThrowingStream<TmuxInventoryLoop.Event, any Error> {
         try requireOpen()
         guard let paths else { throw TransportError.tmuxServerNotRunning(socketName: socketName) }
         let nonce = nonce()
@@ -310,8 +310,8 @@ actor TmuxSSHTransport: TmuxTransport {
     /// goes silent for longer than its heartbeat allows.
     private static func inventories(
         from channel: any WindowsTerminalExecChannel, nonce: String, silenceLimit: Duration
-    ) -> AsyncThrowingStream<TmuxInventory, any Error> {
-        let (stream, continuation) = AsyncThrowingStream.makeStream(of: TmuxInventory.self)
+    ) -> AsyncThrowingStream<TmuxInventoryLoop.Event, any Error> {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: TmuxInventoryLoop.Event.self)
         let reading = Task {
             var reader = TmuxInventoryLoop.Reader(nonce: nonce)
             var failure: (any Error)?
@@ -321,8 +321,7 @@ actor TmuxSSHTransport: TmuxTransport {
                     else { break }
                     for event in reader.read(bytes) {
                         switch event {
-                        case .inventory(let inventory): continuation.yield(inventory)
-                        case .alive: break
+                        case .inventory, .alive: continuation.yield(event)
                         case .gone: break loop
                         }
                     }

@@ -76,6 +76,7 @@ final class AgentComposerStore: ComposerDraftOperations {
         let route: ComposerRoute
         let stagedImagePaths: [String]
         fileprivate var droidSessionID: String? = nil
+        fileprivate var shownOwnerAtSend: String? = nil
         fileprivate let draftText: String
         fileprivate var stagedImages: [ComposerImageAttachment]
         fileprivate var agentWasWorkingAtSend: Bool
@@ -238,6 +239,7 @@ final class AgentComposerStore: ComposerDraftOperations {
 
     private let target: String
     private var agentStatus: AgentStatus
+    private(set) var isWorkingInBackgroundOnly = false
     private var statusRevision: UInt64 = 0
     private let statusUpdates: AsyncStream<ConsoleStore.AgentStatusUpdate>?
     /// Pace and budget for waiting out a fresh Agent's launch on
@@ -342,6 +344,18 @@ final class AgentComposerStore: ComposerDraftOperations {
 
     var hasPendingDroppedImages: Bool {
         hasPendingImages
+    }
+
+    var hasUnsentDraft: Bool {
+        !draft.isEmpty
+            || !imageAttachments.isEmpty
+            || !parkedDrafts.isEmpty
+            || !queuedImageSelections.isEmpty
+            || !queuedVideoSelections.isEmpty
+            || !queuedFileSelections.isEmpty
+            || !activeImageOperations.isEmpty
+            || voice.blocksSend
+            || messages.contains(where: { $0.state == .sending })
     }
 
     /// The text Send delivers: typed prose plus any ready staged image paths.
@@ -614,8 +628,6 @@ final class AgentComposerStore: ComposerDraftOperations {
         draftSelection = NSRange(location: (draft as NSString).length, length: 0)
     }
 
-    /// Starts consuming Console's existing per-Agent status fan-out. This
-    /// does not open a Transport event stream or perform an RPC.
     func open() {
         guard !hasOpened else { return }
         hasOpened = true
@@ -626,8 +638,16 @@ final class AgentComposerStore: ComposerDraftOperations {
                 if let status = update.status {
                     self.agentStatusDidChange(status)
                 }
+                self.workingInBackgroundOnlyDidChange(update.isWorkingInBackgroundOnly)
             }
         }
+    }
+
+    func end() {
+        statusTask?.cancel()
+        statusTask = nil
+        voice.cancel()
+        abandonDroppedImagesForTeardown()
     }
 
     /// The already-open Attach PTY writer owned by Agent detail. Blocked
@@ -715,6 +735,7 @@ final class AgentComposerStore: ComposerDraftOperations {
             route: policy.route,
             stagedImagePaths: readyImagePaths,
             droidSessionID: draftOwner,
+            shownOwnerAtSend: policy.shownDraftOwner?(),
             draftText: draft,
             stagedImages: imageAttachments,
             agentWasWorkingAtSend: agentStatus == .working,
@@ -729,7 +750,7 @@ final class AgentComposerStore: ComposerDraftOperations {
         messages.append(message)
         var policy = policy
         if let refusal = await policy.prepare(message.text, for: message.droidSessionID) {
-            returnToDraft(message.id)
+            returnRefused(message.id, policy: policy)
             return .refused(refusal)
         }
         return await deliver(message.id, policy: policy)
@@ -755,6 +776,7 @@ final class AgentComposerStore: ComposerDraftOperations {
         messages[index].statusRevisionAtSend = statusRevision
         messages[index].observedWorkingAfterSend = false
         messages[index].tracksAgentProgress = true
+        messages[index].shownOwnerAtSend = policy.shownDraftOwner?()
         messages[index].state = .sending
         var policy = policy
         if let refusal = await policy.prepare(messages[index].text, for: messages[index].droidSessionID) {
@@ -814,6 +836,27 @@ final class AgentComposerStore: ComposerDraftOperations {
         }
     }
 
+    func returnWithdrawnToDraft(_ id: Message.ID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }), case .delivered = messages[index].state
+        else { return }
+        if messages[index].stagedImages.isEmpty {
+            messages[index].stagedImages = messages[index].stagedImagePaths.map { path in
+                let isVideo = HostFileKind(name: (path as NSString).lastPathComponent) == .video
+                return ComposerImageAttachment(kind: isVideo ? .video : .image, phase: .ready(path: path))
+            }
+        }
+        returnToDraft(id)
+    }
+
+    private func returnRefused(_ id: Message.ID, policy: ComposerDeliveryPolicy) {
+        if let index = messages.firstIndex(where: { $0.id == id }), let owner = messages[index].droidSessionID,
+           messages[index].shownOwnerAtSend == owner, let shown = policy.shownDraftOwner?(), shown != owner {
+            bindChatDraft(to: shown)
+            if draftOwner == shown { messages[index].droidSessionID = shown }
+        }
+        returnToDraft(id)
+    }
+
     /// Removes an echo and puts its text and staged images back in front of
     /// whatever has been added since.
     private func returnToDraft(_ id: Message.ID) {
@@ -844,6 +887,14 @@ final class AgentComposerStore: ComposerDraftOperations {
         where messages[index].state == .outcomeUnknown && recorded.contains(messages[index].id) {
             messages[index].state = .delivered(.acknowledged)
             releaseStagedImages(ofMessageAt: index)
+        }
+    }
+
+    func workingInBackgroundOnlyDidChange(_ isBackgroundOnly: Bool) {
+        guard isWorkingInBackgroundOnly != isBackgroundOnly else { return }
+        isWorkingInBackgroundOnly = isBackgroundOnly
+        if isBackgroundOnly {
+            stop.agentStatusChanged(to: .idle, keepWaitingWhileBlocked: offersStopWhileBlocked)
         }
     }
 
@@ -967,7 +1018,7 @@ final class AgentComposerStore: ComposerDraftOperations {
             }
             return success
         case .refused(let refusal):
-            returnToDraft(id)
+            returnRefused(id, policy: policy)
             return .refused(refusal)
         case .failed(let message):
             return fail(id, message: message)
@@ -1322,5 +1373,12 @@ final class AgentComposerStore: ComposerDraftOperations {
         default:
             missingAttachMessage
         }
+    }
+}
+
+extension AgentComposerSession {
+    func end() {
+        leaveStaging()
+        composer.end()
     }
 }
