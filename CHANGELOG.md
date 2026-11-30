@@ -9,6 +9,7 @@ Entries reference the pull request that made the change.
 
 ### Added
 
+- Tap **Stop** in an Antigravity CLI Agent's **Chat** on macOS and Linux Rex Hosts once Heeler has identified its conversation, as on other Hosts. Stop interrupts the turn and then ends the background commands that turn started, through Antigravity CLI's `/tasks`. A command Heeler can't end is named under the Composer with how to stop it in the terminal. (PR #917)
 - See Changes totals in the Agents list, the branch and totals on the Agent detail's status line, and the branch on **By Workspace** repository cards for Rex Agents on macOS and Linux. (PR #909)
 - Use **Copy Pane ID** on Rex Hosts. It copies the terminal's block id (`block:<uuid>`), which `rex send -b`, `rex capture -b` and `rex focus` take; add `-s <session>` when running them from a Rex terminal in another session. (PR #909)
 - See each tmux Pane's terminal title in Agent and Terminal rows, with status glyphs stripped as on Herdr TUI, and find it with search. A change to the title alone can take up to five seconds to show. A window you named still leads its Terminal rows, as a named Tab does on Herdr TUI. (PR #909)
@@ -35,7 +36,7 @@ Entries reference the pull request that made the change.
 ### Changed
 
 - Send from **Chat** and answer Blocked cards in a conversation picked with **Choose a Conversation** on a Rex Host, as on herdr-core and tmux. Each write first checks that the same Agent and conversation still hold the terminal, and Heeler drops the choice if a message you send doesn't appear in it. **Stop** still needs a conversation Heeler identified on its own. (PR #909)
-- Check before **Stop** in **Chat** on herdr-core and tmux Hosts that the turn Chat shows is still running in that conversation, as on Rex Hosts, including a conversation picked with **Choose a Conversation**. If the terminal moved to another conversation or the turn ended, Stop presses nothing and says so. A Chat that shows no turn yet stops as before. (PR #909)
+- Check before **Stop** in **Chat** on herdr-core and tmux Hosts that the turn Chat shows is still running in that conversation, as on Rex Hosts, including a conversation picked with **Choose a Conversation** unless it is a Codex one, since Codex can run a side chat's turn in the same terminal. If the terminal moved to another conversation or the turn ended, Stop presses nothing and says so. A Chat that shows no turn yet stops as before. (PR #909, PR #916)
 - Show the generic card, with its numbered options and keys, for a prompt Heeler can't recognize on a Rex Host, and the keys on a Blocked screen with no prompt, as on herdr-core and tmux. (PR #909)
 - Open `heeler://agent?host=…&session=…&pane=…` links from other apps on herdr-core, tmux and Rex Hosts. The pane id picks the kind of Server, so a tmux or Rex link opens its Host even beside a Herdr TUI Host at the same address: a tmux pane id is `%` and a number, with `session` naming its socket, and a Rex link leaves `session` out and names the pane as `<session id>/<block id>`. Any other pane id opens a herdr-core Host on that `session` only when no Herdr TUI Host matches. A link that matches more than one Host still opens the Console. (PR #909)
 - When reading a conversation times out, **Chat** says the Host is slow to answer and counts down to its next try, waiting longer after each timeout up to 30 seconds, with **Retry Now** and **Show Agent Terminal**. Saved messages stay on screen under a banner. (PR #910)
@@ -50,6 +51,8 @@ Entries reference the pull request that made the change.
 
 ### Fixed
 
+- Stop **Chat** showing another terminal's conversation for a Codex Agent on a Herdr TUI Host. Chat now shows a conversation Herdr reports only when the Agent's own Codex has it open. A Codex started without `--no-daemon` shows **Codex Started Without --no-daemon** instead, and a `--no-daemon` Codex that Herdr reports another terminal's conversation for shows **Another Terminal's Conversation**. (PR #914)
+- Show an Antigravity CLI Agent's **Background Work** (background commands, timers and subagents) above the **Chat** Composer on macOS and Linux Rex Hosts, as on other Hosts. Chat showed the Agent as **Working** while that work ran, without listing it. (PR #913)
 - Show a Rex Agent's saved messages as soon as its **Chat** opens after Heeler launches, instead of **Looking for the conversation…** while the Rex Host reads each terminal's foreground program. (PR #912)
 - Drop a dead connection to a Herdr TUI Host about 3 seconds after the network changes, even when it changes again during that check, as on herdr-core and Rex Hosts. Each further change restarted the check, so the Host held a dead link until 3 seconds after the last one. (PR #909)
 - Keep checking an idle Herdr TUI Host's connection in the background after the network changes during one of those checks. Heeler stopped checking until the Host reconnected, so a link that died later could look connected until you returned to Heeler or a request timed out. (PR #909)
