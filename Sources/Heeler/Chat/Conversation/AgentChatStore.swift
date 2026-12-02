@@ -25,9 +25,9 @@ struct AgentChatSource: Sendable {
     /// them.
     var processInfo: (@Sendable () async throws -> PaneProcessInfo)?
     var codexThreadHold: (@Sendable () async throws -> CodexThreadHold?)?
+    var isSavedChat: (@MainActor @Sendable () -> Bool)? = nil
     /// The Agent's pane, which a Blocked card reads and answers.
     var screen: BlockedScreenIO = .unavailable
-    var stopScreen: BlockedScreenIO?
     /// A herdr-core Host reports no session, so Chat checks the Agent's process
     /// in place of `agentInfo`, and only when Chat opens or an event says the
     /// answer may have changed, never on a timer (ADR 0034).
@@ -539,7 +539,6 @@ final class AgentChatStore {
     /// The pane as a Blocked card types into it: on a herdr-core Host, each
     /// step only while the process read last still holds the terminal.
     var screenIO: BlockedScreenIO { source.screen }
-    var stopScreenIO: BlockedScreenIO { source.stopScreen ?? source.screen }
     /// The pictures image rows show, read over the same Host connection.
     @ObservationIgnored let thumbnails: ChatImageThumbnails
     @ObservationIgnored private let timing: Timing
@@ -595,7 +594,17 @@ final class AgentChatStore {
     /// Candidates the user has read, the only ones a confirmation may name.
     @ObservationIgnored private var previewedCandidates: Set<String> = []
     /// Why the last check of the Agent's process bound nothing.
-    private var evidenceReason: ChatUnavailableReason?
+    private var evidenceReason: ChatUnavailableReason? {
+        didSet {
+            guard followed == nil, Self.awaitsFirstPrompt(oldValue) != Self.awaitsFirstPrompt(evidenceReason) else { return }
+            blocked.displayedInputSessionChanged()
+        }
+    }
+
+    private static func awaitsFirstPrompt(_ reason: ChatUnavailableReason?) -> Bool {
+        guard case .noConversationYet? = reason else { return false }
+        return true
+    }
     /// Where the last check that bound says the Agent keeps its Transcripts,
     /// and the directory it filed this conversation under, if it said.
     @ObservationIgnored private var evidenceRoot: String?
@@ -759,9 +768,9 @@ final class AgentChatStore {
         /// The conversation it went into, how its file was laid out, and
         /// how far it had been read: while that layout holds, the program
         /// records the prompt at or after this offset.
-        let generation: Int
-        let layout: Int
-        let floor: UInt64
+        var generation: Int
+        var layout: Int
+        var floor: UInt64
         /// The entries showing when it was sent, none of which can record
         /// it, wherever a rewrite moves them.
         let knownEntries: Set<ChatEntryID>
@@ -813,7 +822,9 @@ final class AgentChatStore {
             ChatImagePreviewReader.Kept(cache: $0, hostID: source.hostID, opener: agent.terminalID)
         }
         self.keptFiles = keptFiles
-        thumbnails = ChatImageThumbnails(source: .init(files: source.files, kept: keptFiles))
+        thumbnails = ChatImageThumbnails(
+            source: .init(files: source.files, kept: keptFiles),
+            yieldToText: source.yieldToVisibleChat ?? {})
         self.timing = timing
         self.now = now
         let resolution: ConversationReference.Resolution = source.sessionEvidence != nil
@@ -823,8 +834,10 @@ final class AgentChatStore {
         blocked = BlockedCardStore(program: program, io: source.screen)
         if source.requiresIndependentInputSession, !program.pinsComposerToSession {
             blocked.captureSessionCheck = { [weak self] in
-                guard let self, let session = followed?.sessionID else { return nil }
-                return (session, self.independentInputSession())
+                guard let self else { return nil }
+                if let session = followed?.sessionID { return (session, self.independentInputSession()) }
+                guard case .noConversationYet = evidenceReason else { return nil }
+                return (firstDraftID.uuidString, self.independentInputSession(allowFirstPrompt: true))
             }
             blocked.readRexRequests = { [weak self] in
                 await self?.readRexRecord()?.transcript.pendingRequests
@@ -1097,8 +1110,12 @@ final class AgentChatStore {
     /// thumbnails come from ``thumbnails``. A path a message names may be
     /// relative to the Agent's directory or start at `~` (`ChatImageLink`).
     func readImage(at path: String) async throws -> Data {
-        try await ChatImagePreviewReader.read(
-            path: try await resolveHostPath(path), files: source.files, kept: keptFiles)
+        let resolved = try await resolveHostPath(path)
+        let files = source.files
+        let kept = keptFiles
+        return try await thumbnails.previewing(resolved) {
+            try await ChatImagePreviewReader.read(path: resolved, files: files, kept: kept)
+        }
     }
 
     func resolveHostPath(_ path: String, files: ChatHostFiles? = nil) async throws -> String {
@@ -1481,6 +1498,10 @@ final class AgentChatStore {
                 adopt(reported, replacingAgent: identityChanged)
             }
             wake()
+        } else if let followed, awaitsCodexHold(followed) {
+            needsCodexHoldCheck = true
+            followReference()
+            wake()
         }
         guard statusChanged else { return }
         let activity = ChatAgentActivity(next.status)
@@ -1704,15 +1725,11 @@ final class AgentChatStore {
             let recordRevision = sessionRecordRevision
             let session = await source.cachedSession(agent)
             guard !Task.isCancelled else { return }
-            // Retry the local lookup if inventory replaced this Agent while
-            // the directory was loading. Its cache must precede remote work.
             guard recordRevision == sessionRecordRevision else { continue }
-            guard engine == nil, resolution == .noSession,
+            guard engine == nil, resolution == .noSession, evidenceReason == nil,
                 case .bound(let reference) = ConversationReference.resolve(session), reference.program == program,
                 !awaitsCodexHold(reference)
             else { break }
-            // Keep resolution unresolved: a saved binding permits local
-            // display, never remote reads of an unconfirmed session.
             followReference(cachedReference: reference)
         }
         while !restored, let engine {
@@ -2181,6 +2198,7 @@ final class AgentChatStore {
 
     private func awaitsCodexHold(_ reference: ConversationReference) -> Bool {
         guard source.codexThreadHold != nil, !codexHoldUnreadable else { return false }
+        if source.isSavedChat?() == true { return false }
         switch codexReportCheck {
         case .held(reference)?, .unverified(reference)?: return false
         default: return true
@@ -2188,7 +2206,8 @@ final class AgentChatStore {
     }
 
     private var codexHoldCheckIsDue: Bool {
-        guard source.codexThreadHold != nil, !codexHoldUnreadable, case .bound(let reference) = resolution,
+        guard source.codexThreadHold != nil, !codexHoldUnreadable, source.isSavedChat?() != true,
+            case .bound(let reference) = resolution,
             codexReportCheck != .held(reference)
         else { return false }
         if needsCodexHoldCheck { return true }
@@ -2376,6 +2395,7 @@ final class AgentChatStore {
             return
         }
         if let engine { Task { await engine.save(force: true) } }
+        let unfollowedGeneration = followed == nil ? conversationGeneration : nil
         followed = target
         blocked.displayedInputSessionChanged()
         droidTaskStops.removeAll()
@@ -2428,8 +2448,19 @@ final class AgentChatStore {
             showUnavailable()
         } else {
             conversation = ChatConversationSnapshot()
+            if let unfollowedGeneration { adoptSends(of: unfollowedGeneration) }
             if isAwaitingSession { conversation.phase = .unavailable(awaitingReason) }
             updateReadFailure()
+        }
+    }
+
+    private func adoptSends(of generation: Int) {
+        let date = now()
+        for index in sends.indices where sends[index].generation == generation {
+            sends[index].generation = conversationGeneration
+            sends[index].layout = conversation.layoutGeneration
+            sends[index].floor = 0
+            if sends[index].deliveredAt != nil { sends[index].deliveredAt = date }
         }
     }
 
@@ -3292,20 +3323,19 @@ final class AgentChatStore {
 
     // MARK: Sent prompts
 
-    /// Matches sends to the prompts the transcript recorded: first in,
-    /// first out, one to one, equal keys, and only prompts recorded after
-    /// the send. A send that went into an earlier conversation, such as the
-    /// first prompt that makes Codex report a session, may match anywhere in
-    /// the current one, as may one sent before the file was rewritten; an
-    /// entry already showing at the send never matches it. A discarded or
-    /// misdirected send takes only a prompt no other send matches, so
-    /// sending its text again settles the new send; a returned send the user
-    /// added to in the box takes a prompt that contains it. Conservative on
-    /// purpose: a wrong match would hide a prompt that never arrived. A
-    /// discarded, refused or misdirected send that any prompt recorded after
-    /// it overtakes, unmatched or matched by a later send, is abandoned: it
-    /// is no longer the conversation's latest message. A send from before it
-    /// recorded late does not overtake it.
+    /// Matches sends to the prompts the transcript recorded: first in, first
+    /// out, one to one, equal keys, and only prompts recorded after the
+    /// send. A send that went into an earlier conversation may match
+    /// anywhere in the current one, as may one sent before the file was
+    /// rewritten; an entry already showing at the send never matches it. A
+    /// discarded or misdirected send takes only a prompt no other send
+    /// matches, so sending its text again settles the new send; a returned
+    /// send the user added to in the box takes a prompt that contains it.
+    /// Conservative on purpose: a wrong match would hide a prompt that never
+    /// arrived. A discarded, refused or misdirected send that any prompt
+    /// recorded after it overtakes, unmatched or matched by a later send, is
+    /// abandoned: it is no longer the conversation's latest message. A send
+    /// from before it recorded late does not overtake it.
     private func matchSends() {
         let span = PerfTrace.begin("chat.store.match-sends")
         defer { PerfTrace.end(span) }

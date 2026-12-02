@@ -114,9 +114,11 @@ struct ChatRow: Identifiable, Sendable {
     }
 
     /// The text the row wraps, for the layout's first guess at its height.
-    /// Nil for a row whose height does not follow its text: a plain tool call
-    /// stays a line or two whatever it ran.
     var extent: ChatRowExtent? {
+        estimatedExtent()
+    }
+
+    func estimatedExtent(groupLineLimit: Int? = 2) -> ChatRowExtent? {
         switch content {
         case .assistant(let source, let blocks):
             return ChatRowExtent(
@@ -161,7 +163,11 @@ struct ChatRow: Identifiable, Sendable {
             if inlineFileRows > 0 {
                 return ChatRowExtent(textBytes: 0, blocks: 1, chrome: topSpacing + 6 + CGFloat(inlineFileRows) * 24)
             }
-            return nil
+            return ChatRowExtent(textBytes: 0, blocks: 1, chrome: topSpacing)
+        case .toolGroup(let group):
+            // The group row caps its summary at two lines outside accessibility sizes.
+            return ChatRowExtent(
+                textBytes: group.summary.utf8.count, blocks: 1, chrome: topSpacing, lineLimit: groupLineLimit)
         case .questions(let questions) where !questions.isEmpty:
             let bytes = questions.reduce(0) { $0 + $1.text.utf8.count + ($1.answer?.utf8.count ?? 0) }
             return ChatRowExtent(
@@ -239,6 +245,7 @@ struct ChatRow: Identifiable, Sendable {
         case .tool, .toolGroup: true
         case .reasoning(let reasoning): !reasoning.text.isEmpty
         case .turnHeader(let header): header.isFoldable
+        case .notice(let notice): notice.detail?.isEmpty == false
         default: false
         }
     }

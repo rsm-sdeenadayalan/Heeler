@@ -82,7 +82,14 @@ the PTY and long-lived stream-local paths can take one short turn per call.
 Any operation that means to release the mutex between turns has to re-resolve
 its channel by id from a driver registry afterwards: invalidation frees the
 session, `libssh2_session_free` destroys every channel attached to it, and a
-pointer captured before the release would dangle.
+pointer captured before the release would dangle. A channel no registry holds,
+such as one whose open finished after its caller left, or the SFTP channel
+`closeSFTP` has already taken out of its registry, is reached only by the call
+closing it, so that call releases the mutex too: each of its turns checks that
+the session is still valid before it touches the pointer, and invalidation
+clears that flag before it frees anything. The direct-tcpip pump is the
+exception. It runs without the operation mutex, on a session no other
+operation may use, so its close has nothing to release.
 
 Sending is the exception, and it cuts across every channel. The pending
 outbound packet is **session** state: `odata`, `olen`, `osent` and `ototal_num`
@@ -148,11 +155,22 @@ stays serialized by the channel-open slot. Once initialized, SFTP
 operations release the shared session operation mutex during `EAGAIN` waits so
 concurrent interactive PTY reads and writes (scheduled with `.interactive`
 priority) make progress without head-of-line blocking, while the SFTP gate
-prevents a second SFTP caller from touching the handle. If a Swift task is
-cancelled while an SFTP reply is in flight, `SessionDriver` performs a bounded
-non-cancellable drain (up to 2 seconds) and retires the shared SFTP client if
-that budget expires so subsequent callers cannot read a shifted response
-(ADR 0063).
+prevents a second SFTP caller from touching the handle. Directory listings and
+opening a file for writing held the mutex for each round trip until #871, so a
+listing whose reply crossed behind a terminal's output kept that terminal from
+being read. Removing a file still holds it: failure compensation keeps the
+mutex from its unlink until it has reclaimed a client whose request failed,
+and plain removal shares that path. If a Swift task is
+cancelled while the reply to a metadata call, an open for reading or a
+directory listing's open or read is in flight, `SessionDriver` performs a
+bounded non-cancellable drain (up to 2 seconds) and retires the shared SFTP
+client if that budget expires so subsequent callers cannot read a shifted
+response (ADR 0063). Listings were outside this until #938: libssh2 keeps one
+open and one readdir in progress per client, so a listing left mid-reply handed
+its reply to the next listing of any folder. Reads and writes on an open file
+are not drained; the caller closes the handle, and libssh2 discards the
+replies to that handle's outstanding requests. An open for writing is not
+drained either.
 
 Waits are released session-wide rather than per channel. libssh2 buffers what
 it decrypts, so an operation reading its own channel consumes the packets the

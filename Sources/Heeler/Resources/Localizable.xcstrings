@@ -1982,28 +1982,6 @@
         }
       }
     },
-    "%@ saves this conversation once it has a first message." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ は最初のメッセージを受け取るとこの会話を保存します。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 会在收到第一条消息后保存此对话。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 會在有第一則訊息後儲存此對話。"
-          }
-        }
-      }
-    },
     "%@ saves this conversation once it has a first message. Send a message to start it." : {
       "localizations" : {
         "ja" : {
@@ -3531,6 +3509,47 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新增 %lld、移除 %lld"
+          }
+        }
+      }
+    },
+    "%lld agents" : {
+      "comment" : "Total number of Agents on a Host in a Live Activity.",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld agent"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld agents"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 件のエージェント"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 个 Agent"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 個 Agent"
           }
         }
       }
@@ -5484,6 +5503,29 @@
     "+%lld" : {
       "shouldTranslate" : false
     },
+    "+%lld done" : {
+      "comment" : "Lock Screen footer count of additional Agents with a result to read.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完了 +%lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已完成 +%lld"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "+%lld 個已完成"
+          }
+        }
+      }
+    },
     "+%lld more" : {
       "localizations" : {
         "ja" : {
@@ -5506,25 +5548,43 @@
         }
       }
     },
-    "+%lld more · May be out of date" : {
-      "comment" : "Live Activity lock screen caption: Agents not shown, and a stale update",
+    "+%lld needs you" : {
+      "comment" : "Lock Screen footer count of additional Agents waiting for input.",
       "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "+%lld needs you"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "+%lld need you"
+                }
+              }
+            }
+          }
+        },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+%lld 件 · 最新でない可能性があります"
+            "value" : "+%lld 件が入力待ち"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另有 %lld 项 · 可能已过期"
+            "value" : "+%lld 个待处理"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "+%lld 個 · 可能不是最新"
+            "value" : "+%lld 個待處理"
           }
         }
       }
@@ -5588,6 +5648,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "、"
+          }
+        }
+      }
+    },
+    "+%lld working" : {
+      "comment" : "Lock Screen footer count of additional Agents still working.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "作業中 +%lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工作中 +%lld"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "+%lld 個工作中"
           }
         }
       }
@@ -11002,7 +11085,6 @@
     },
     "Antigravity limits" : {},
     "Antigravity models" : {},
-    "Antigravity opens Chat after its first conversation is recorded. Use its terminal for the first message, commands and approval dialogs." : {},
     "Any Label" : {
       "localizations" : {
         "ja" : {
@@ -16261,6 +16343,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Claude 的備註欄位已開啟，按下的按鍵會被輸入到其中。"
+          }
+        }
+      }
+    },
+    "Claude's review doesn't match the card at question %lld, so Heeler didn't submit the answers. Check them here or in the terminal." : {
+      "comment" : "Blocked card notice when Claude's review page lists another question or answer; %lld is the question number",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude の確認ページは質問 %lld でカードと一致しないため、Heeler は回答を送信しませんでした。ここでまたはターミナルで確認してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude 确认页的第 %lld 个问题与卡片不一致，因此 Heeler 未提交回答。请在此处或终端中检查。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude 檢閱畫面的第 %lld 題與卡片不同，因此 Heeler 沒有送出答案。請在這裡或終端機中確認。"
           }
         }
       }
@@ -40288,7 +40393,7 @@
       }
     },
     "May be out of date" : {
-      "comment" : "Live Activity lock screen caption for a stale update",
+      "comment" : "Lock Screen Live Activity footer when updates have stopped.",
       "localizations" : {
         "ja" : {
           "stringUnit" : {
@@ -86092,6 +86197,9 @@
           }
         }
       }
+    },
+    "more" : {
+      "comment" : "Ends the expanded Dynamic Island's count of Agents without a card, as in “+1 ✓ +2 ◌ more”."
     },
     "more than %@ file changed" : {
       "localizations" : {

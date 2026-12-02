@@ -485,9 +485,8 @@ final class RexConsoleProjection: ConsoleHostProjection {
             RexAgentRule.status(of: details, heldBy: kind) == .unknown
         else { return nil }
         var record = HerdrCoreTerminalRecord(rexTerminal: details, paneID: paneID, chatPick: nil)
-        let arguments = [details.argv0 ?? name] + (details.script.map { [$0] } ?? [])
         record.foreground = HerdrCoreForeground(
-            pid: details.processID, name: name, argv: arguments, cwd: details.directory ?? "")
+            pid: details.processID, name: name, argv: RexAgentRule.arguments(of: details), cwd: details.directory ?? "")
         if let report = RexAgentRule.report(of: details, heldBy: kind) {
             record.reported = true
             record.status = HerdrCoreTerminalStatus(
@@ -631,7 +630,7 @@ final class RexConsoleProjection: ConsoleHostProjection {
               let address = RexPaneAddress(paneID: paneID), let details = listedDetails(at: address),
               RexAgentRule.agentKind(in: details) == ChatProgram.agy.rawValue else { return nil }
         switch RexAgentRule.status(of: details, heldBy: ChatProgram.agy.rawValue) {
-        case .idle, .done, .working: return details.processID
+        case .idle, .done, .working, .blocked: return details.processID
         default: return nil
         }
     }
@@ -670,21 +669,28 @@ final class RexConsoleProjection: ConsoleHostProjection {
             guard details.processID == antigravityPID,
                   RexAgentRule.agentKind(in: details) == program.rawValue else { return unavailable }
         }
-        let evidence = try await chatBinder(at: address, details: details, program: program, server: activeServer)
+        var evidence = try await chatBinder(at: address, details: details, program: program, server: activeServer)
             .check(chatRecord(at: address, details: details))
         if program == .agy {
-            // After /clear the same PID can hold its next presence lock before
-            // the first message publishes the official transcript.
-            guard case .bound(let id, let root?, _) = evidence,
-                  let uuid = ConversationReference.canonicalUUID(id) else { return unavailable }
-            let path = AgyTranscriptLocator.transcriptPath(inFolder: AgyTranscriptLocator.folder(in: root, id: uuid))
-            let head: RemoteFileSlice?
-            do {
-                head = try await chatHostFiles().read(.init(path: path, offset: 0, maxBytes: 1))
-            } catch TransportError.hostFileUnreadable(_) {
-                head = nil
+            switch evidence {
+            case .unavailable(.noConversationYet):
+                break
+            case .bound(let id, let root?, _):
+                guard let uuid = ConversationReference.canonicalUUID(id) else { return unavailable }
+                let path = AgyTranscriptLocator.transcriptPath(inFolder: AgyTranscriptLocator.folder(in: root, id: uuid))
+                let head: RemoteFileSlice?
+                do {
+                    head = try await chatHostFiles().read(.init(path: path, offset: 0, maxBytes: 1))
+                } catch TransportError.hostFileUnreadable(_) {
+                    head = nil
+                }
+                // After /clear the same PID can hold its next presence lock before
+                // the first message publishes the official transcript.
+                if head?.data.first != 0x7B { evidence = .unavailable(.noConversationYet(program)) }
+            default:
+                return unavailable
             }
-            guard head?.data.first == 0x7B, details.processID == antigravityForeground(in: paneID) else { return unavailable }
+            guard details.processID == antigravityForeground(in: paneID) else { return unavailable }
         }
         guard server == activeServer else { throw TransportError.rexServerGone }
         return evidence
@@ -821,7 +827,8 @@ final class RexConsoleProjection: ConsoleHostProjection {
             processScope: .rex(
                 sessionID: address.sessionID, blockID: address.blockID,
                 foregroundNames: Self.foregroundNames(
-                    details, onWindows: HerdrCoreHostSystem(kernel: kernel) == .windows)))
+                    details, onWindows: HerdrCoreHostSystem(kernel: kernel) == .windows),
+                foregroundArguments: RexAgentRule.arguments(of: details)))
     }
 
     /// What Rex named of a terminal's foreground: its name, and its first
