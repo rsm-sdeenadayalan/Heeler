@@ -24,6 +24,7 @@ final class FileDiffStore {
 
     private(set) var file: ChangedFile
     let checkout: CheckoutLocation
+    let revisions: CommitRevisions?
     private(set) var phase: Phase = .loading
     @ObservationIgnored private(set) var preparedDocument: FileDiffPreparedDocument?
     private(set) var isRefreshing = false
@@ -54,14 +55,16 @@ final class FileDiffStore {
     @ObservationIgnored private var hasRead = false
     @ObservationIgnored private var activeRead: Task<(FilePatch, FileDiffPreparedDocument), any Error>?
     @ObservationIgnored private var readID = UUID()
+    @ObservationIgnored private var offersSideBySide = DiffLayoutSettings.shared.offersSideBySide
 
     init(
-        file: ChangedFile, checkout: CheckoutLocation,
+        file: ChangedFile, checkout: CheckoutLocation, revisions: CommitRevisions? = nil,
         read: @escaping @Sendable (FilePatchRequest) async throws -> FilePatch,
         now: @escaping @MainActor () -> Date = { Date() }
     ) {
         self.file = file
         self.checkout = checkout
+        self.revisions = revisions
         self.read = read
         self.now = now
         self.latestListFile = file
@@ -72,7 +75,10 @@ final class FileDiffStore {
         activeRead?.cancel()
     }
 
-    func appear() async {
+    func appear(offersSideBySide: Bool? = nil) async {
+        if let offersSideBySide {
+            self.offersSideBySide = offersSideBySide
+        }
         guard !hasRead else { return }
         await refresh()
     }
@@ -135,14 +141,16 @@ final class FileDiffStore {
         let listedFile = latestListFile
         let requestedFile = listedFile ?? file
         guard activeRead == nil, !Task.isCancelled,
-            let request = FilePatchRequest(file: requestedFile, checkout: checkout, limit: limit)
+            let request = FilePatchRequest(
+                file: requestedFile, checkout: checkout, limit: limit, revisions: revisions)
         else { return }
         let id = UUID()
         readID = id
+        let includesSideBySide = offersSideBySide
         let task = Task.detached(priority: .userInitiated) { [read] in
             let patch = try await read(request)
             try Task.checkCancellation()
-            let prepared = FileDiffPreparedDocument(patch: patch)
+            let prepared = FileDiffPreparedDocument(patch: patch, includesSideBySide: includesSideBySide)
             return (patch, prepared)
         }
         activeRead = task

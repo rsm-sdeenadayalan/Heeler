@@ -161,6 +161,15 @@ final class BlockedCardStore {
         init(session: String) { self.session = session }
     }
     var droidRevision: DroidRevision?
+    @ObservationIgnored var unsentAnswers: UnsentText?
+
+    func typedAnswer(field: Int, on card: BlockedCard) -> String {
+        unsentAnswers?.answer(to: card.dialog.fingerprint.value, field: field) ?? ""
+    }
+
+    func keepTypedAnswer(_ text: String, field: Int, on card: BlockedCard) {
+        unsentAnswers?.keepAnswer(text, to: card.dialog.fingerprint.value, field: field)
+    }
     private(set) var droidStartupGuidance: String?
     private(set) var droidStartupStep: String?
     private(set) var progress: Progress = .ready
@@ -558,16 +567,25 @@ final class BlockedCardStore {
         }
         defer { actingDroidCard = nil }
         if program == .droid, let command = shown.dialog.subject.command, let full = shown.request?.summary,
-           command != full, DroidDialog.elidedCommand(command, matches: full),
-           !(await checkDroidApprovalDetails(shown, command: full)) {
-            notice = String(localized: "Review the full command in this Droid terminal. Chat could not verify its approval details.")
-            return
+           command != full, DroidDialog.elidedCommand(command, matches: full) {
+            progress = .acting
+            notice = nil
+            guard await checkDroidApprovalDetails(shown, command: full) else {
+                finish(
+                    notice: String(
+                        localized: "Review the full command in this Droid terminal. Chat could not verify its approval details."))
+                return
+            }
         }
         var answered: BlockedCard?
         var answerKind: BlockedAnswerKind = .unknown
         let isConfirmed = await act(
             on: shown.dialog.fingerprint,
             onSent: { [self] in
+                switch action {
+                case .focus, .openNote, .expandQuestions: break
+                default: unsentAnswers?.forgetAnswers(to: shown.dialog.fingerprint.value)
+                }
                 if answerKind != .unknown { holdAnsweredRexCall() }
                 await io.recordAnswer?(answerKind)
             }
@@ -727,6 +745,7 @@ final class BlockedCardStore {
             else {
                 return
             }
+            if index == 0 { unsentAnswers?.forgetAnswers(to: shown.dialog.fingerprint.value) }
             // Codex and Antigravity CLI submit every answer with the last
             // one.
             if index == form.questions.count - 1, program == .codex || program == .agy {

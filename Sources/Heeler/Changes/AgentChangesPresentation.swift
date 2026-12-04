@@ -108,6 +108,7 @@ final class AgentChangesPresentation {
 
     private func leaveShown() {
         guard let shown = store else { return }
+        shown.history.closeOpened()
         store = nil
         handBack(shown)
     }
@@ -130,9 +131,15 @@ extension AgentChangesPresentation {
         console: ConsoleStore
     ) -> AgentChangesPresentation {
         AgentChangesPresentation(row: (console.rowChanges, agentID)) { [console] fixedDirectory in
-            console.makeChangesStore(
+            let store = console.makeChangesStore(
                 agentID: agentID, hostID: hostID, fixedDirectory: fixedDirectory,
                 openingDirectory: openingDirectory)
+            if fixedDirectory == nil {
+                store.refreshAgentDirectory = { [weak console] in
+                    await console?.refreshTerminalInventory(on: hostID)
+                }
+            }
+            return store
         }
     }
 }
@@ -167,6 +174,14 @@ extension ConsoleStore {
             listUntrackedDirectory: { [weak self] request in
                 guard let self else { throw TransportError.cancelled }
                 return try await self.listUntrackedDirectory(request, on: hostID)
+            },
+            readCommitLog: { [weak self] request in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.readCommitLog(request, on: hostID)
+            },
+            readCommit: { [weak self] request in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.readCommit(request, on: hostID)
             },
             gate: gitExecGate(for: hostID),
             agentStatus: { [weak self] in

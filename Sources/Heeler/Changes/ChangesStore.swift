@@ -126,10 +126,12 @@ final class ChangesStore {
     @ObservationIgnored private var hasRead = false
 
     let fileDiff: FileDiffPresenter
+    let history: CommitHistoryStore
 
     @ObservationIgnored var insertReference: (@MainActor (String) -> Void)?
     @ObservationIgnored var copyToPasteboard: (@MainActor (String) -> Void)?
     @ObservationIgnored var referencesFollowAgentDirectory = true
+    @ObservationIgnored var refreshAgentDirectory: (@MainActor () async -> Void)?
 
     /// `directory` is asked on every read, so an Agent that moved to another
     /// Checkout is read where it is now.
@@ -141,6 +143,12 @@ final class ChangesStore {
         },
         listUntrackedDirectory: @escaping @Sendable (UntrackedDirectoryRequest) async throws
             -> UntrackedDirectoryListing = { _ in throw ChangesReadError.unavailable },
+        readCommitLog: @escaping @Sendable (CommitLogRequest) async throws -> CommitLogPage = { _ in
+            throw ChangesReadError.unavailable
+        },
+        readCommit: @escaping @Sendable (CommitDetailRequest) async throws -> CommitDetail = { _ in
+            throw ChangesReadError.unavailable
+        },
         gate: GitExecGate? = nil,
         agentStatus: (@MainActor () -> AsyncStream<ConsoleStore.AgentStatusUpdate>)? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -159,6 +167,10 @@ final class ChangesStore {
             read: GitExecGate.wrapping(gate, priority: .interactive, operation: readPatch), now: now)
         self.untrackedDirectories = UntrackedDirectoryExpansions(
             list: GitExecGate.wrapping(gate, priority: .interactive, operation: listUntrackedDirectory))
+        self.history = CommitHistoryStore(
+            readLog: GitExecGate.wrapping(gate, priority: .interactive, operation: readCommitLog),
+            readDetail: GitExecGate.wrapping(gate, priority: .interactive, operation: readCommit),
+            readPatch: GitExecGate.wrapping(gate, priority: .interactive, operation: readPatch))
     }
 
     /// Reads once per store; returning to the view reads nothing new once a
@@ -173,6 +185,11 @@ final class ChangesStore {
 
     /// Reads the Checkout again, keeping the current document on screen.
     func refresh() async {
+        await refresh(automatic: false)
+        guard let refreshAgentDirectory, !Task.isCancelled else { return }
+        let readFrom = lastDirectory
+        await refreshAgentDirectory()
+        guard !Task.isCancelled, let current = directory(), current != readFrom else { return }
         await refresh(automatic: false)
     }
 
@@ -250,6 +267,7 @@ final class ChangesStore {
             readDispatchedSequence = dispatchedSequence
             autoRefresh.readWasWhileWorking = autoRefresh.readSawWorking || autoRefresh.status == .working
             fileDiff.listDidRefresh(result.changes)
+            history.noteChanges(result.changes)
             onLoaded?(result.changes)
             onReadCompleted?(self)
             if automatic, hadRead, announcesAutomaticUpdates {
@@ -367,6 +385,7 @@ final class ChangesStore {
         autoRefresh.readWasWhileWorking =
             other.autoRefresh.readWasWhileWorking || selfWasWorkingDuringRead
         fileDiff.listDidRefresh(changes)
+        history.noteChanges(changes)
         onLoaded?(changes)
     }
 
@@ -405,5 +424,6 @@ final class ChangesStore {
         directoryPrefix = other.directoryPrefix
         readAt = otherReadAt
         autoRefresh.readWasWhileWorking = other.autoRefresh.readWasWhileWorking
+        history.noteChanges(changes)
     }
 }

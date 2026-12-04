@@ -525,6 +525,8 @@ actor ChatConversationEngine {
     /// The localization entries are worded in now, which a saved document
     /// must match to join live rows (`ChatCacheDocument.localization`).
     private let localization: String
+    private var mutationGateOccupied = false
+    private var mutationGateWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     init(
         reference: ConversationReference,
@@ -570,10 +572,13 @@ actor ChatConversationEngine {
         transcript.model = document.model
         transcript.effort = document.effort
         transcript.permissionMode = document.permissionMode
+        transcript.steps = document.steps
         return transcript
     }
 
     func restore() async -> ChatConversationSnapshot {
+        guard await acquireMutationGate() else { return snapshot }
+        defer { releaseMutationGate() }
         switch await cache.load(cacheKey) {
         case .hit(let saved):
             guard let document = saved.adapterRevision == adapter.revision ? saved : adapter.migrateCache?(saved),
@@ -601,6 +606,17 @@ actor ChatConversationEngine {
     /// current first. `lostAMessage` says a message delivered to the
     /// Agent went unrecorded past its echo timeout.
     func open(
+        directories: [String], context: ChatProjectionContext, lostAMessage: Bool = false,
+        requiresLiveBody: Bool = false
+    ) async -> ChatConversationSnapshot {
+        guard await acquireMutationGate() else { return snapshot }
+        defer { releaseMutationGate() }
+        return await openLocked(
+            directories: directories, context: context, lostAMessage: lostAMessage,
+            requiresLiveBody: requiresLiveBody)
+    }
+
+    private func openLocked(
         directories: [String], context: ChatProjectionContext, lostAMessage: Bool = false,
         requiresLiveBody: Bool = false
     ) async -> ChatConversationSnapshot {
@@ -641,6 +657,12 @@ actor ChatConversationEngine {
     /// Reads what the program appended since the last look. Without a
     /// source to follow it changes nothing; the owner opens again.
     func poll(context: ChatProjectionContext) async -> ChatConversationSnapshot {
+        guard await acquireMutationGate() else { return snapshot }
+        defer { releaseMutationGate() }
+        return await pollLocked(context: context)
+    }
+
+    private func pollLocked(context: ChatProjectionContext) async -> ChatConversationSnapshot {
         setContext(context)
         if var source {
             do {
@@ -667,10 +689,7 @@ actor ChatConversationEngine {
                 case .skippedAhead(let lines):
                     try await start(source, lines: lines, keepsOffsets: true)
                 case .missing:
-                    // Claude moves a session's file on `/cd`, Codex on
-                    // archive, and a store can lose the session: look for
-                    // it again, keeping what shows.
-                    return await open(
+                    return await openLocked(
                         directories: directories, context: context, lostAMessage: lostAMessage,
                         requiresLiveBody: requiresLiveBody)
                 }
@@ -700,8 +719,14 @@ actor ChatConversationEngine {
     /// moved, else polls. A search that fails is a read failure, so the
     /// owner can look again. Other programs only poll.
     func relocate(context: ChatProjectionContext) async -> ChatConversationSnapshot {
+        guard await acquireMutationGate() else { return snapshot }
+        defer { releaseMutationGate() }
+        return await relocateLocked(context: context)
+    }
+
+    private func relocateLocked(context: ChatProjectionContext) async -> ChatConversationSnapshot {
         guard reference.program == .codex, !adapter.readsByQuery, let current = source?.path else {
-            return await poll(context: context)
+            return await pollLocked(context: context)
         }
         setContext(context)
         do {
@@ -715,7 +740,7 @@ actor ChatConversationEngine {
             projectIfNeeded()
             return snapshot
         }
-        return await poll(context: context)
+        return await pollLocked(context: context)
     }
 
     /// Reads the tail of the transcript at `path` and follows it, or confirms
@@ -763,6 +788,12 @@ actor ChatConversationEngine {
     /// A cancelled read costs the request nothing: the next call reads the
     /// page again.
     func loadOlder(context: ChatProjectionContext, automatic: Bool = false) async -> ChatConversationSnapshot {
+        guard await acquireMutationGate() else { return snapshot }
+        defer { releaseMutationGate() }
+        return await loadOlderLocked(context: context, automatic: automatic)
+    }
+
+    private func loadOlderLocked(context: ChatProjectionContext, automatic: Bool = false) async -> ChatConversationSnapshot {
         setContext(context)
         if isCacheBacked {
             do {
@@ -817,7 +848,7 @@ actor ChatConversationEngine {
                 break
             case .missing, .rewritten:
                 endOlderSearch()
-                return await open(
+                return await openLocked(
                     directories: directories, context: context, lostAMessage: lostAMessage,
                     requiresLiveBody: requiresLiveBody)
             }
@@ -875,6 +906,8 @@ actor ChatConversationEngine {
 
     /// Saves what shows, at most once per save interval unless `force`.
     func save(force: Bool = false) async {
+        guard await acquireMutationGate() else { return }
+        defer { releaseMutationGate() }
         let entries = snapshot.transcript.recordedEntries
         guard case .following(let path) = snapshot.phase, let source,
             let head = source.head, !entries.isEmpty
@@ -903,6 +936,7 @@ actor ChatConversationEngine {
             backgroundWork: transcript.savedBackgroundWork.filter { item in
                 item.taskID.flatMap { foundTeammates[$0] }?.id != item.id
             },
+            steps: transcript.steps,
             latestPromptOffset: transcript.latestPromptOffset, turns: transcript.turns,
             precedingTurnEnd: transcript.precedingTurnEnd, model: transcript.model,
             effort: transcript.effort, permissionMode: transcript.permissionMode,
@@ -1601,19 +1635,36 @@ actor ChatConversationEngine {
         }
         guard reference.length <= ChatToolPreview.maximumFetchBytes else { return .failure(.tooLong) }
         do {
-            if isCacheBacked, self.reference.program == .claude, tool.fileChanges != nil {
-                try await hydrateFromCache()
-                projectIfNeeded()
-            }
-            guard let source else { return .failure(.notFollowing) }
+            let currentSource: any ChatTranscriptSource
             let activeReducer: any ChatTranscriptReducer
-            if let reducer {
-                activeReducer = reducer
+            if isCacheBacked, self.reference.program == .claude, tool.fileChanges != nil {
+                guard await acquireMutationGate() else {
+                    return .failure(.unreadable(String(localized: "The Host could not be read.")))
+                }
+                defer { releaseMutationGate() }
+                if isCacheBacked {
+                    try await hydrateFromCache()
+                    projectIfNeeded()
+                }
+                guard let source else { return .failure(.notFollowing) }
+                currentSource = source
+                if let reducer {
+                    activeReducer = reducer
+                } else {
+                    activeReducer = adapter.makeReducer(
+                        ChatReducerSeed(path: source.path, firstLine: try await firstLine(for: source)))
+                }
             } else {
-                activeReducer = adapter.makeReducer(
-                    ChatReducerSeed(path: source.path, firstLine: try await firstLine(for: source)))
+                guard let source else { return .failure(.notFollowing) }
+                currentSource = source
+                if let reducer {
+                    activeReducer = reducer
+                } else {
+                    activeReducer = adapter.makeReducer(
+                        ChatReducerSeed(path: source.path, firstLine: try await firstLine(for: source)))
+                }
             }
-            guard let line = try await source.line(at: reference, files: files) else { return .failure(.gone) }
+            guard let line = try await currentSource.line(at: reference, files: files) else { return .failure(.gone) }
             let output = ChatToolPreview.$limits.withValue(ChatToolPreview.expandedLimits) {
                 ChatFileChanges.$limits.withValue(ChatFileChanges.expandedLimits) {
                     activeReducer.output(of: line, for: tool)
@@ -1654,6 +1705,42 @@ actor ChatConversationEngine {
     /// one that went missing (ADR 0034). Herdr TUI reports only ids that exist.
     private func isConversationStillToStart(_ reason: ChatUnavailableReason) -> Bool {
         mayStillBeToStart && reason == .sessionStore(.opencode, .sessionMissing(otherStores: []))
+    }
+
+    private func acquireMutationGate() async -> Bool {
+        if Task.isCancelled { return false }
+        if !mutationGateOccupied {
+            mutationGateOccupied = true
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else if !mutationGateOccupied {
+                    mutationGateOccupied = true
+                    continuation.resume(returning: true)
+                } else {
+                    mutationGateWaiters.append((id: waiterID, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelMutationWaiter(waiterID) }
+        }
+    }
+
+    private func cancelMutationWaiter(_ id: UUID) {
+        guard let index = mutationGateWaiters.firstIndex(where: { $0.id == id }) else { return }
+        mutationGateWaiters.remove(at: index).continuation.resume(returning: false)
+    }
+
+    private func releaseMutationGate() {
+        if mutationGateWaiters.isEmpty {
+            mutationGateOccupied = false
+        } else {
+            mutationGateWaiters.removeFirst().continuation.resume(returning: true)
+        }
     }
 
     /// Whether nothing found under an id Host evidence named can mean its first message
@@ -2063,6 +2150,12 @@ actor ChatConversationEngine {
             transcript.carryBackgroundWork(
                 joined.backgroundWork ?? [], launchedBefore: windowStart,
                 latestPromptOffset: joined.latestPromptOffset)
+            if transcript.steps == nil, let earlierSteps = joined.steps {
+                let newerPrompt = transcript.latestPromptOffset ?? 0
+                if earlierSteps.hasUnfinished || newerPrompt <= earlierSteps.updatedAtOffset {
+                    transcript.steps = earlierSteps
+                }
+            }
             reachedStart = joined.reachedStart
         } else if olderUnreadable {
             transcript.entries.insert(

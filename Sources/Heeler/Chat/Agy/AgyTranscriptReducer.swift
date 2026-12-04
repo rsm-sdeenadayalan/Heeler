@@ -17,7 +17,7 @@ import Foundation
 /// ended, so turns record when they started only, and Chat shows no time
 /// worked rather than one that leaves out the reply.
 struct AgyTranscriptReducer: ChatTranscriptReducer {
-    static let revision = 9
+    static let revision = 10
 
     private var steps: [UInt64: AgyStep] = [:]
     private var orderedSteps: [AgyStep] = []
@@ -25,39 +25,95 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
     private var oversized: Set<UInt64> = []
 
     mutating func append(_ lines: [ChatLine]) {
+        guard !lines.isEmpty else { return }
+        let decoder = JSONDecoder()
+        var batch: [AgyStep] = []
+        batch.reserveCapacity(lines.count)
+        var hasDuplicates = false
+
         for line in lines {
             if line.isTruncated {
                 oversized.insert(line.offset)
             }
-            guard let step = AgyStep.decode(line) else {
+            guard let step = AgyStep.decode(line, using: decoder) else {
                 invalid.insert(line.offset)
                 continue
             }
-            let existed = steps.updateValue(step, forKey: line.offset) != nil
-            upsertOrdered(step, existed: existed)
+            if steps.updateValue(step, forKey: line.offset) != nil {
+                hasDuplicates = true
+            }
+            batch.append(step)
         }
+
+        guard !batch.isEmpty else { return }
+
+        if hasDuplicates {
+            var seen: Set<UInt64> = []
+            seen.reserveCapacity(batch.count)
+            var deduped: [AgyStep] = []
+            deduped.reserveCapacity(batch.count)
+            for step in batch.reversed() where seen.insert(step.offset).inserted {
+                deduped.append(step)
+            }
+            deduped.reverse()
+            batch = deduped
+        }
+
+        mergeOrdered(batch)
     }
 
-    private mutating func upsertOrdered(_ step: AgyStep, existed: Bool) {
-        if !existed, let last = orderedSteps.last, last.offset < step.offset {
-            orderedSteps.append(step)
+    private mutating func mergeOrdered(_ incoming: [AgyStep]) {
+        var batch = incoming
+        var isAscending = true
+        for index in 1..<batch.count where batch[index - 1].offset >= batch[index].offset {
+            isAscending = false
+            break
+        }
+        if !isAscending {
+            batch.sort { $0.offset < $1.offset }
+        }
+        if orderedSteps.isEmpty {
+            orderedSteps = batch
             return
         }
-        var low = 0
-        var high = orderedSteps.count
-        while low < high {
-            let mid = (low + high) / 2
-            if orderedSteps[mid].offset < step.offset {
-                low = mid + 1
+        if let existingLast = orderedSteps.last, let batchFirst = batch.first, existingLast.offset < batchFirst.offset {
+            orderedSteps.append(contentsOf: batch)
+            return
+        }
+        if let batchLast = batch.last, let existingFirst = orderedSteps.first, batchLast.offset < existingFirst.offset {
+            var combined: [AgyStep] = []
+            combined.reserveCapacity(batch.count + orderedSteps.count)
+            combined.append(contentsOf: batch)
+            combined.append(contentsOf: orderedSteps)
+            orderedSteps = combined
+            return
+        }
+        var merged: [AgyStep] = []
+        merged.reserveCapacity(orderedSteps.count + batch.count)
+        var existingIndex = 0
+        var batchIndex = 0
+        while existingIndex < orderedSteps.count && batchIndex < batch.count {
+            let existingOffset = orderedSteps[existingIndex].offset
+            let incomingOffset = batch[batchIndex].offset
+            if existingOffset < incomingOffset {
+                merged.append(orderedSteps[existingIndex])
+                existingIndex += 1
+            } else if incomingOffset < existingOffset {
+                merged.append(batch[batchIndex])
+                batchIndex += 1
             } else {
-                high = mid
+                merged.append(batch[batchIndex])
+                existingIndex += 1
+                batchIndex += 1
             }
         }
-        if low < orderedSteps.count, orderedSteps[low].offset == step.offset {
-            orderedSteps[low] = step
-        } else {
-            orderedSteps.insert(step, at: low)
+        if existingIndex < orderedSteps.count {
+            merged.append(contentsOf: orderedSteps[existingIndex...])
         }
+        if batchIndex < batch.count {
+            merged.append(contentsOf: batch[batchIndex...])
+        }
+        orderedSteps = merged
     }
 
     mutating func prepend(_ lines: [ChatLine]) { append(lines) }
@@ -87,6 +143,7 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
             // A result sent to the background tells the model how to follow
             // its task; it is no output (`AgyToolCall.activity`).
             guard step.status != .running else { return nil }
+            if tool.name == "update_steps", step.status != .error { return nil }
             return .preview(AgyToolCall.preview(of: step, kind: tool.kind, name: tool.name))
         case .systemMessage:
             if let end = Self.taskEnd(in: step) {
@@ -284,6 +341,7 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
         /// Waits sent to the background (`AgyToolCall.waitTools`) no step
         /// has come after yet.
         var waits: [Int] = []
+        var stepCallHistory: [Int: (previous: ChatStepList?, applied: ChatStepList?)] = [:]
         /// The steps read so far, for a step agy wrote twice.
         var seenSteps: Set<Int> = []
 
@@ -349,6 +407,9 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
 
         private mutating func readPrompt(_ step: AgyStep) {
             closeForNextPrompt()
+            if let current = transcript.steps, !current.hasUnfinished {
+                transcript.steps = nil
+            }
             if let selection = step.modelSelection {
                 transcript.model = selection.model
                 transcript.effort = selection.effort
@@ -429,7 +490,14 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
                 }
                 let entryID = Self.id(step, "tool:\(position)")
                 let index = calls.count
-                calls.append(AgyToolCall(entryID: entryID, call: call, offset: step.offset, createdAt: step.createdAt))
+                let agyCall = AgyToolCall(entryID: entryID, call: call, offset: step.offset, createdAt: step.createdAt)
+                calls.append(agyCall)
+                if let parsed = agyCall.parsedSteps {
+                    let previous = transcript.steps
+                    let next = parsed.isEmpty ? nil : ChatStepList(steps: parsed, updatedAtOffset: step.offset)
+                    stepCallHistory[index] = (previous: previous, applied: next)
+                    transcript.steps = next
+                }
                 pending.append(index)
                 open?.calls.append(index)
                 let placeholder = ChatToolActivity(kind: .other, name: call.name, title: call.name, status: .running)
@@ -447,6 +515,9 @@ struct AgyTranscriptReducer: ChatTranscriptReducer {
             note(step)
             let index = pending.removeFirst()
             calls[index].result = step
+            if step.status == .error, let entry = stepCallHistory[index], transcript.steps == entry.applied {
+                transcript.steps = entry.previous
+            }
             if step.status == .running {
                 if calls[index].name == "schedule" {
                     waits.append(index)

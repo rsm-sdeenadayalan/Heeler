@@ -2048,16 +2048,6 @@
         }
       }
     },
-    "%@ session %@" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "%1$@ session %2$@"
-          }
-        }
-      }
-    },
     "%@ session version %lld" : {
       "comment" : "What Chat can't read, in “Chat can't read %@.”: a program name, then its transcript version",
       "localizations" : {
@@ -2684,28 +2674,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ · 已停用"
-          }
-        }
-      }
-    },
-    "%@ · Last 30 days" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@ · 過去 30 日間"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ · 过去 30 天"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ · 近 30 天"
           }
         }
       }
@@ -5530,6 +5498,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 分鐘"
+          }
+        }
+      }
+    },
+    "%lld/%lld steps" : {
+      "comment" : "Steps done out of all the steps in an Agent's checklist; the plural follows the second number",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld/%2$#@steps@"
+          },
+          "substitutions" : {
+            "steps" : {
+              "argNum" : 2,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg step"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg steps"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld/%2$lld ステップ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld/%2$lld 步"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld/%2$lld 步"
           }
         }
       }
@@ -10264,6 +10283,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所有背景 Agent 已停止"
+          }
+        }
+      }
+    },
+    "All done" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべて完了"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全部完成"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全部完成"
           }
         }
       }
@@ -15504,7 +15545,6 @@
         }
       }
     },
-    "Checking conversation…" : {},
     "Checking notification status" : {
       "localizations" : {
         "ja" : {
@@ -16662,6 +16702,28 @@
     },
     "Clear its scrollback, then reattach." : {},
     "Clear selected day" : {},
+    "Clear steps" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ステップをクリア"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除步骤"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除步驟"
+          }
+        }
+      }
+    },
     "Clear text" : {
       "comment" : "Accessibility label for the button that clears the rename text field.",
       "localizations" : {
@@ -18184,6 +18246,9 @@
         }
       }
     },
+    "Commit" : {},
+    "Commit %@" : {},
+    "Commits" : {},
     "Compaction cancelled" : {
       "localizations" : {
         "ja" : {
@@ -18276,6 +18341,7 @@
         }
       }
     },
+    "Compared with the first parent, %@." : {},
     "Complete" : {},
     "Completed" : {
       "comment" : "A subagent's recorded event",
@@ -18732,50 +18798,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在連線到 %@…"
-          }
-        }
-      }
-    },
-    "Connecting to the Host…" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ホストに接続中…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在连接主机…"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在連線到主機…"
-          }
-        }
-      }
-    },
-    "Connecting to the Host… Showing saved messages." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ホストに接続中… 保存済みのメッセージを表示しています。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在连接主机… 当前显示已保存的消息。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在連線到主機…顯示已儲存的訊息。"
           }
         }
       }
@@ -19642,6 +19664,7 @@
         }
       }
     },
+    "Copy Hash" : {},
     "Copy Hunk" : {
       "localizations" : {
         "ja" : {
@@ -19708,6 +19731,7 @@
         }
       }
     },
+    "Copy Message" : {},
     "Copy Node ID" : {
       "localizations" : {
         "ja" : {
@@ -19880,6 +19904,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "複製已移除的路徑"
+          }
+        }
+      }
+    },
+    "Copy Session ID" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "セッション ID をコピー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷贝会话 ID"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "複製工作階段 ID"
           }
         }
       }
@@ -20950,6 +20996,7 @@
       }
     },
     "Couldn't Import File" : {},
+    "Couldn't Load Earlier Commits" : {},
     "Couldn't Load Folders" : {
       "localizations" : {
         "ja" : {
@@ -21060,6 +21107,7 @@
         }
       }
     },
+    "Couldn't Read Commit" : {},
     "Couldn't Read Diff" : {
       "localizations" : {
         "ja" : {
@@ -21082,6 +21130,7 @@
         }
       }
     },
+    "Couldn't Read History" : {},
     "Couldn't Read This Folder" : {
       "localizations" : {
         "ja" : {
@@ -23278,6 +23327,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "目錄"
+          }
+        }
+      }
+    },
+    "Directories and models by day need Host Helper %@ or newer." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "日ごとのディレクトリとモデルには Host Helper %@ 以降が必要です。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按天查看目录和模型需要 Host Helper %@ 或更高版本。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按日查看目錄和模型需要 Host Helper %@ 或更新版本。"
+          }
+        }
+      }
+    },
+    "Directories and models by day need plugin %@ or newer." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "日ごとのディレクトリとモデルにはプラグイン %@ 以降が必要です。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按天查看目录和模型需要插件 %@ 或更高版本。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按日查看目錄和模型需要外掛 %@ 或更新版本。"
+          }
+        }
+      }
+    },
+    "Directories and models by day need plugin %@ or newer; this Host has %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Directories and models by day need plugin %1$@ or newer; this Host has %2$@."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "日ごとのディレクトリとモデルにはプラグイン %1$@ 以降が必要です。このホストには %2$@ が導入されています。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按天查看目录和模型需要插件 %1$@ 或更高版本；此主机当前版本为 %2$@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按日查看目錄和模型需要外掛 %1$@ 或更新版本；此主機的版本為 %2$@。"
           }
         }
       }
@@ -28154,6 +28275,7 @@
         }
       }
     },
+    "Git didn't report which commit HEAD points at." : {},
     "Git's ownership protection refused this Checkout because it belongs to another user account on the Host. Heeler doesn't bypass that protection." : {
       "localizations" : {
         "ja" : {
@@ -35157,28 +35279,6 @@
         }
       }
     },
-    "Hide Workspace terminals" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ワークスペースのターミナルを隠す"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "隐藏工作区终端"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "隱藏工作區終端機"
-          }
-        }
-      }
-    },
     "Hide shortcut row" : {
       "localizations" : {
         "ja" : {
@@ -35425,6 +35525,7 @@
         }
       }
     },
+    "History" : {},
     "Hold to read a day" : {
       "localizations" : {
         "ja" : {
@@ -36885,6 +36986,7 @@
         }
       }
     },
+    "Insert Commit Reference" : {},
     "Insert Line Reference" : {
       "localizations" : {
         "ja" : {
@@ -40075,6 +40177,7 @@
         }
       }
     },
+    "Loading earlier commits…" : {},
     "Loading earlier messages" : {
       "localizations" : {
         "ja" : {
@@ -42864,6 +42967,7 @@
         }
       }
     },
+    "No Commits Yet" : {},
     "No Conversations Found" : {
       "localizations" : {
         "ja" : {
@@ -45945,6 +46049,72 @@
         }
       }
     },
+    "Nothing recorded in the last 7 days." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "過去 7 日間に記録はありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "过去 7 天内无记录。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "過去 7 天沒有任何記錄。"
+          }
+        }
+      }
+    },
+    "Nothing recorded on this day." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この日の記録はありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这一天无记录。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這一天沒有任何記錄。"
+          }
+        }
+      }
+    },
+    "Nothing recorded today." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今日の記録はありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今天无记录。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今天沒有任何記錄。"
+          }
+        }
+      }
+    },
     "Nothing to Choose From" : {
       "localizations" : {
         "ja" : {
@@ -47181,6 +47351,7 @@
         }
       }
     },
+    "Open Commit %@" : {},
     "Open Devin’s message field in this terminal to send." : {},
     "Open Devin’s terminal for this action." : {},
     "Open Devin’s terminal to review this prompt." : {},
@@ -47252,6 +47423,7 @@
         }
       }
     },
+    "Open Latest Commit" : {},
     "Open Mission Control in the Droid terminal to view or manage missions." : {},
     "Open Settings" : {
       "localizations" : {
@@ -48817,28 +48989,6 @@
         }
       }
     },
-    "Opens a new shell tab in this Workspace" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このワークスペースに新しいシェルのタブを開きます"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在此工作区中打开新的 Shell 标签页"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在此工作區開啟新的 shell 分頁"
-          }
-        }
-      }
-    },
     "Opens a preview" : {
       "localizations" : {
         "ja" : {
@@ -48901,6 +49051,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "開啟欄位動作"
+          }
+        }
+      }
+    },
+    "Opens in Chat" : {
+      "comment" : "VoiceOver value of an Agent in the Terminals grid whose detail opens on Chat.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "チャットで開きます"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在对话中打开"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在對話中開啟"
           }
         }
       }
@@ -50453,6 +50626,7 @@
         }
       }
     },
+    "Parent" : {},
     "Parent folder" : {
       "localizations" : {
         "ja" : {
@@ -50475,6 +50649,7 @@
         }
       }
     },
+    "Parents" : {},
     "Passing" : {
       "localizations" : {
         "ja" : {
@@ -54017,6 +54192,8 @@
         }
       }
     },
+    "Reading commits…" : {},
+    "Reading commit…" : {},
     "Reading from the Host…" : {
       "localizations" : {
         "ja" : {
@@ -60702,6 +60879,7 @@
         }
       }
     },
+    "Show History" : {},
     "Show Host Issues" : {},
     "Show More" : {
       "localizations" : {
@@ -61228,6 +61406,7 @@
         }
       }
     },
+    "Showing the latest %@ commits. Older history stays on the Host." : {},
     "Showing what was read at %@." : {
       "localizations" : {
         "ja" : {
@@ -61465,6 +61644,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "顯示所有背景工作。"
+          }
+        }
+      }
+    },
+    "Shows all steps." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのステップを表示します。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示所有步骤。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "顯示所有步驟。"
           }
         }
       }
@@ -63041,6 +63242,7 @@
         }
       }
     },
+    "Start of history" : {},
     "Start or open a thread in this Amp terminal. Chat will follow it here." : {
       "localizations" : {
         "zh-Hans" : {
@@ -63587,6 +63789,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "第 %1$lld 步，共 %2$lld 步，%3$@"
+          }
+        }
+      }
+    },
+    "Steps" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ステップ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "步骤"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "步驟"
           }
         }
       }
@@ -69783,6 +70007,7 @@
         }
       }
     },
+    "The Host took too long to answer." : {},
     "The Host took too long to fetch the worktree's starting commit." : {
       "localizations" : {
         "ja" : {
@@ -76844,6 +77069,7 @@
         }
       }
     },
+    "This branch's first commit will show here." : {},
     "This build is missing its licence notices. Please report it." : {
       "localizations" : {
         "ja" : {
@@ -78038,6 +78264,7 @@
         }
       }
     },
+    "This is a shallow clone. Earlier commits aren't on the Host." : {},
     "This is no longer the same linked worktree. Nothing was removed." : {
       "localizations" : {
         "ja" : {
@@ -81398,6 +81625,34 @@
         }
       }
     },
+    "Update steps (%lld/%lld)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Update steps (%1$lld/%2$lld)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ステップを更新（%1$lld/%2$lld）"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新步骤（%1$lld/%2$lld）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新步驟（%1$lld/%2$lld）"
+          }
+        }
+      }
+    },
     "Update the Herdr instance configured for this Host." : {
       "localizations" : {
         "ja" : {
@@ -82171,6 +82426,36 @@
         }
       }
     },
+    "Usage breakdown title" : {
+      "comment" : "A Usage breakdown's title: Models, Directories or Days, then the day or range it covers",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ · %2$@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ · %2$@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ · %2$@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ · %2$@"
+          }
+        }
+      }
+    },
     "Usage comes with the Host Helper, which is not available on native Windows yet." : {
       "localizations" : {
         "ja" : {
@@ -82359,6 +82644,36 @@
     },
     "Usage note about one Host" : {
       "comment" : "A note about one of several Hosts: the Host's name, then the note",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@: %2$@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@: %2$@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@：%2$@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@：%2$@"
+          }
+        }
+      }
+    },
+    "Usage program part" : {
+      "comment" : "One program's part of a directory's usage, read by VoiceOver: the program, then its figure",
       "extractionState" : "extracted_with_value",
       "localizations" : {
         "en" : {
@@ -87157,6 +87472,7 @@
         }
       }
     },
+    "merge" : {},
     "mise, Volta, fnm, nvm, asdf, nodenv, nvs, nodebrew, n, proto, pnpm, Homebrew, the SSH PATH, Nix, snap, MacPorts and the login shell" : {
       "localizations" : {
         "ja" : {
@@ -87840,6 +88156,7 @@
       }
     },
     "sync issue" : {},
+    "tag %@" : {},
     "tailcat address" : {
       "localizations" : {
         "ja" : {

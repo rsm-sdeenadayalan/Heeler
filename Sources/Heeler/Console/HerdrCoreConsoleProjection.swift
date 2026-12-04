@@ -319,9 +319,12 @@ final class HerdrCoreConsoleProjection: ConsoleHostProjection {
             if status != .connected { invalidateInventory() }
             publish()
         case .snapshot(let snapshot, let coreID):
-            // Pins go first: a crash in between still finds another core next time.
             if let known = memory.coreID(for: host.id), known != coreID {
                 pins.removePins(hostID: host.id)
+                lastKnownAgentsByPane = [:]
+                shownAgents = []
+                droppedPicks = [:]
+                droppedLaunchHints = [:]
                 chatTypings = [:]
             }
             memory.noteCore(coreID, for: host.id)
@@ -440,10 +443,34 @@ final class HerdrCoreConsoleProjection: ConsoleHostProjection {
                 $0.columns = columns
                 $0.rows = rows
             }
+            guard !isAwaitingSnapshot else { return }
+            if var row = terminalsByPane[terminal],
+                row.gridColumns != columns || row.gridRows != rows
+            {
+                row.gridColumns = columns
+                row.gridRows = rows
+                terminalsByPane[terminal] = row
+                publish()
+            }
+            return
         case .title(let terminal, let title):
-            update(terminal) { $0.title = title }
-            // A `-NoExit` PowerShell's title can end its Agent, as a foreground can.
+            guard let index = records.firstIndex(where: { $0.address == terminal }) else { return }
+            let previousAgent = HerdrCoreAgentRule.agent(in: records[index])
+            let wasDone = memory.turnStates(for: host.id)[terminal]?.isDone == true
+            records[index].title = title
+            let nextAgent = HerdrCoreAgentRule.agent(in: records[index])
             noteTurns(of: terminal) { _, _ in }
+            let isDone = memory.turnStates(for: host.id)[terminal]?.isDone == true
+            if previousAgent != nextAgent || wasDone != isDone {
+                rebuildRows()
+                publish()
+                return
+            }
+            guard !isAwaitingSnapshot else { return }
+            if foldTitle(title, for: terminal) {
+                publish()
+            }
+            return
         case .foreground(let terminal, let foreground):
             sessionEventCounts[terminal, default: 0] += 1
             foregroundChanges &+= 1
@@ -492,6 +519,7 @@ final class HerdrCoreConsoleProjection: ConsoleHostProjection {
             sidebarRevision &+= 1
         case .keep(let terminal, let keep):
             update(terminal) { $0.keep = keep }
+            return
         case .lost(let terminal, let end):
             update(terminal) {
                 $0.pid = nil
@@ -543,6 +571,63 @@ final class HerdrCoreConsoleProjection: ConsoleHostProjection {
     private func update(_ address: String, _ change: (inout HerdrCoreTerminalRecord) -> Void) {
         guard let index = records.firstIndex(where: { $0.address == address }) else { return }
         change(&records[index])
+    }
+
+    private func foldTitle(_ title: String, for terminal: String) -> Bool {
+        let terminalTitle = title.isEmpty ? nil : title
+        let stripped = terminalTitle.map(TerminalTitleGlyphs.strip)
+        var changed = false
+        if let current = agentsByPane[terminal] {
+            var row = current
+            let agentStripped = stripped.flatMap { $0.isEmpty ? nil : $0 }
+                ?? AgentNotificationIdentity.kindLabel(row.agent.kind)
+            let titlePane = PaneInfo(
+                agentStatus: row.agent.status,
+                focused: false,
+                paneID: row.agent.paneID,
+                revision: row.agent.revision,
+                tabID: row.agent.tabID,
+                terminalID: row.agent.terminalID,
+                workspaceID: row.agent.workspaceID,
+                agent: row.agent.kind,
+                terminalTitle: terminalTitle,
+                terminalTitleStripped: agentStripped,
+                title: row.agent.paneTitle)
+            row.agent.adoptTitles(of: titlePane)
+            if !row.showsSamePaneValues(as: current) {
+                agentsByPane[terminal] = row
+                changed = true
+            }
+        }
+        if var row = terminalsByPane[terminal] {
+            let pane = row.pane
+            if stripped != pane.terminalTitleStripped {
+                row.pane = PaneInfo(
+                    agentStatus: pane.agentStatus,
+                    focused: pane.focused,
+                    paneID: pane.paneID,
+                    revision: pane.revision,
+                    tabID: pane.tabID,
+                    terminalID: pane.terminalID,
+                    workspaceID: pane.workspaceID,
+                    agent: pane.agent,
+                    agentSession: pane.agentSession,
+                    cwd: pane.cwd,
+                    displayAgent: pane.displayAgent,
+                    foregroundCwd: pane.foregroundCwd,
+                    label: pane.label,
+                    restoreError: pane.restoreError,
+                    scroll: pane.scroll,
+                    stateLabels: pane.stateLabels,
+                    terminalTitle: terminalTitle,
+                    terminalTitleStripped: stripped,
+                    title: pane.title,
+                    tokens: pane.tokens)
+                terminalsByPane[terminal] = row
+                changed = true
+            }
+        }
+        return changed
     }
 
     // MARK: Done per device
@@ -1539,6 +1624,22 @@ final class HerdrCoreConsoleProjection: ConsoleHostProjection {
 
     func readAgentScreen(_ paneID: String) async throws -> ANSIScreen {
         try await chatTyping(at: paneID).readScreen()
+    }
+
+    func readTerminalScreen(_ paneID: String) async throws -> ANSIScreen {
+        let sleep = chatTypingClock.sleep
+        let viewer = try await AsyncDeadline.run(for: HerdrCoreComposerSend.stepTimeout, sleep: sleep) {
+            try await self.openChatViewer(at: paneID, as: .observe)
+        }
+        defer { Task { await viewer.end() } }
+        return try await AsyncDeadline.run(for: HerdrCoreComposerSend.stepTimeout, sleep: sleep) {
+            var paint = HerdrCoreFirstPaint()
+            for try await output in viewer.output {
+                viewer.outputConsumed(output.count)
+                if let screen = paint.receive(output) { return screen }
+            }
+            throw TransportError.cancelled
+        }
     }
 
     func sendAgentKeys(_ keys: [String], to paneID: String) async throws {

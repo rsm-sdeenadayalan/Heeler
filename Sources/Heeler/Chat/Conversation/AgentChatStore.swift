@@ -399,6 +399,7 @@ final class AgentChatStore {
     /// How many of `Timing.unannouncedEvidenceChecks` were taken since a check
     /// that an event, the user or opening Chat asked for.
     @ObservationIgnored private var unannouncedEvidenceChecksTaken = 0
+    @ObservationIgnored private var isLaunchingEvidence = false
     var droidSessionID: String? { program.pinsComposerToSession ? followed?.sessionID : nil }
     var tracksConversationDraft: Bool { program.pinsComposerToSession || source.requiresIndependentInputSession }
 
@@ -458,10 +459,8 @@ final class AgentChatStore {
         return { [weak self] in
             guard let self, let session, let turn, self.composerSessionID == session,
                   self.activeRecordedTurn == turn, await self.confirmSessionBeforeSend() == nil else { return false }
-            let previousRead = self.readsBegun
-            await self.step()
-            return !Task.isCancelled && self.lastAppliedRead > previousRead
-                && self.composerSessionID == session && self.activeRecordedTurn == turn
+            guard await self.performVerifiedStep() else { return false }
+            return self.composerSessionID == session && self.activeRecordedTurn == turn
         }
     }
 
@@ -537,9 +536,7 @@ final class AgentChatStore {
                   self.followed?.namesSameSession(as: shown) == true, self.activeRecordedTurn == turn,
                   !self.program.pinsComposerToSession || (pinnedSession != nil && self.composerSessionID == pinnedSession)
             else { return false }
-            let previousRead = self.readsBegun
-            await self.step()
-            guard self.lastAppliedRead > previousRead, self.activeRecordedTurn == turn,
+            guard await self.performVerifiedStep(), self.activeRecordedTurn == turn,
                   let id = Self.stopSessionID(in: try? await evidence(), admitsPick: admitsPick) else { return false }
             return !Task.isCancelled && ConversationReference(program: self.program, sessionID: id).namesSameSession(as: shown)
                 && self.followed?.namesSameSession(as: shown) == true && self.activeRecordedTurn == turn
@@ -745,6 +742,8 @@ final class AgentChatStore {
     /// conversation, numbered in order (`readAgain(within:until:)`).
     @ObservationIgnored private var readsBegun = 0
     @ObservationIgnored private var lastAppliedRead = 0
+    @ObservationIgnored private var stepGateOccupied = false
+    @ObservationIgnored private var stepGateWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     /// When herdr last reported the Agent idle, while it still is.
     @ObservationIgnored private var idleSince: Date?
     /// When herdr last reported a turn starting. Esc puts back only the
@@ -779,7 +778,7 @@ final class AgentChatStore {
     /// conversation keeps following offline, but its outputs cannot be read.
     @ObservationIgnored private var isHostConnected = true
     /// The latest read for each row, kept so tests can wait for them.
-    @ObservationIgnored private var outputReads: [ChatEntryID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var outputReads: [ChatEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
     /// What each listed Workflow's journal showed, by the Workflow's id.
     @ObservationIgnored private var workflowProgress: [String: ChatWorkflowProgress] = [:]
     /// Live SFTP end-of-run evidence for Claude Code Workflows.
@@ -1012,6 +1011,7 @@ final class AgentChatStore {
         isVisible = false
         warmedPrefetchKey = nil
         stopLoop()
+        cancelOutputReads()
         timeline.reset()
         swarmBoard.reset()
         blocked.end()
@@ -1209,12 +1209,26 @@ final class AgentChatStore {
         }
         waitingOutputs.remove(id)
         outputs.begin(id, at: reference)
+        outputReads.removeValue(forKey: id)?.task.cancel()
+        let token = UUID()
         let generation = conversationGeneration
-        outputReads[id] = Task { [weak self] in
+        let task = Task { [weak self] in
             let result = await engine.output(of: tool)
-            guard let self, conversationGeneration == generation else { return }
+            guard let self else { return }
+            if outputReads[id]?.token == token {
+                outputReads.removeValue(forKey: id)
+            }
+            guard !Task.isCancelled, conversationGeneration == generation else { return }
             outputs.finish(id, at: reference, with: result)
         }
+        outputReads[id] = (token: token, task: task)
+    }
+
+    private func cancelOutputReads() {
+        for entry in outputReads.values {
+            entry.task.cancel()
+        }
+        outputReads.removeAll()
     }
 
     /// Reads the tail window of one Antigravity CLI Swarm member's full
@@ -1275,7 +1289,8 @@ final class AgentChatStore {
 
     /// Resolves once every output read so far has finished, for tests.
     func outputReadsSettled() async {
-        for read in outputReads.values {
+        let reads = Array(outputReads.values.map(\.task))
+        for read in reads {
             await read.value
         }
     }
@@ -1590,6 +1605,58 @@ final class AgentChatStore {
     /// worked, a few reads of Workflow journals. Internal for tests, which
     /// drive turns directly.
     func step() async {
+        guard await acquireStepGate() else { return }
+        defer { releaseStepGate() }
+        await performStep()
+    }
+
+    private func performVerifiedStep() async -> Bool {
+        guard await acquireStepGate() else { return false }
+        defer { releaseStepGate() }
+        let previousRead = readsBegun
+        await performStep()
+        return !Task.isCancelled && lastAppliedRead > previousRead
+    }
+
+    private func acquireStepGate() async -> Bool {
+        if Task.isCancelled { return false }
+        if !stepGateOccupied {
+            stepGateOccupied = true
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else if !stepGateOccupied {
+                    stepGateOccupied = true
+                    continuation.resume(returning: true)
+                } else {
+                    stepGateWaiters.append((id: waiterID, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.cancelStepWaiter(waiterID)
+            }
+        }
+    }
+
+    private func cancelStepWaiter(_ id: UUID) {
+        guard let index = stepGateWaiters.firstIndex(where: { $0.id == id }) else { return }
+        stepGateWaiters.remove(at: index).continuation.resume(returning: false)
+    }
+
+    private func releaseStepGate() {
+        if stepGateWaiters.isEmpty {
+            stepGateOccupied = false
+        } else {
+            stepGateWaiters.removeFirst().continuation.resume(returning: true)
+        }
+    }
+
+    private func performStep() async {
         let runningVisible = isVisible
         if runningVisible {
             isPerformingVisibleStep = true
@@ -1894,7 +1961,9 @@ final class AgentChatStore {
     }
 
     private var loopPace: Duration {
-        if engine == nil { return .seconds(timing.sessionRecheck) }
+        if engine == nil {
+            return .seconds(isLaunchingEvidence ? min(timing.sessionRecheck, 2) : timing.sessionRecheck)
+        }
         return pace(active: source.adapter.readsByQuery ? timing.queryActiveInterval : timing.activeInterval)
     }
 
@@ -1935,6 +2004,10 @@ final class AgentChatStore {
         if agentRefreshFailure != nil {
             guard let lastAgentRefresh else { return true }
             return now().timeIntervalSince(lastAgentRefresh) >= timing.sessionRecheck
+        }
+        if isLaunchingEvidence, isVisible {
+            guard let lastAgentRefresh else { return true }
+            return now().timeIntervalSince(lastAgentRefresh) >= min(timing.sessionRecheck, 2)
         }
         // Devin can replace the ACP writer during /resume without changing
         // the pane's status or the last session reported by a hook.
@@ -1987,8 +2060,15 @@ final class AgentChatStore {
             guard !Task.isCancelled, recordRevision == sessionRecordRevision,
                 !(error is CancellationError), error as? TransportError != .cancelled
             else { return nil }
-            let failure = error as? TransportError
-                ?? .channelFailed(detail: String(describing: type(of: error)))
+            let failure: TransportError =
+                switch error {
+                case let error as TransportError:
+                    error == .timedOut && source.sessionEvidence != nil ? .hostFileTimedOut : error
+                case RexControlError.deadlineExceeded:
+                    .hostFileTimedOut
+                default:
+                    .channelFailed(detail: String(describing: type(of: error)))
+                }
             // A core Host's check never runs on a timer, so no second one would
             // come to say so: it says so now.
             if source.sessionEvidence == nil {
@@ -2053,6 +2133,7 @@ final class AgentChatStore {
         }
         switch evidence {
         case .bound(let sessionID, let transcriptRoot, let directory):
+            isLaunchingEvidence = false
             forgetPick()
             let shown = followed
             adoptBinding(sessionID: sessionID, transcriptRoot: transcriptRoot, directory: directory)
@@ -2067,6 +2148,7 @@ final class AgentChatStore {
                     agyRootSessionID ?? followed?.sessionID ?? sessionID)
             }
         case .picked(let sessionID, let transcriptRoot):
+            isLaunchingEvidence = false
             followsPick = true
             adoptBinding(sessionID: sessionID, transcriptRoot: transcriptRoot, directory: nil)
             if !source.requiresIndependentInputSession {
@@ -2078,6 +2160,7 @@ final class AgentChatStore {
                     agyRootSessionID ?? followed?.sessionID ?? sessionID)
             }
         case .unavailable(let reason):
+            isLaunchingEvidence = false
             let leavesPick = followsPick
             forgetPick()
             evidenceReason = reason
@@ -2091,13 +2174,14 @@ final class AgentChatStore {
             }
             scheduleUnannouncedEvidenceCheck(after: reason)
         case .pickUnconfirmed(let reason):
+            isLaunchingEvidence = false
             evidenceReason = reason
             if program == .agy {
                 source.onAgyConversationBound?(nil, nil)
             }
             awaitSession(reason)
         case .launching:
-            // As before the first check, it stays looking.
+            isLaunchingEvidence = true
             let leavesPick = followsPick
             forgetPick()
             evidenceReason = nil
@@ -2592,7 +2676,7 @@ final class AgentChatStore {
         nextOpen = nil
         failedOpens = 0
         timeoutRetry = nil
-        // Reads still running for the last conversation drop their results.
+        cancelOutputReads()
         outputs = ChatToolOutputs()
         waitingOutputs = []
         workflowProgress = [:]
