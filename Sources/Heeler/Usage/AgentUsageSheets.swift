@@ -16,6 +16,7 @@ struct AgentUsageLimitChip: Identifiable, Equatable {
     var resetsAt: Date? = nil
     /// The Usage Limits card the chip reads, unique on its Host.
     var cardID: String
+    var isLoading: Bool = false
     var id: String { "\(hostID)\(cardID)" }
 
     /// The program, and the Account when its Host has several.
@@ -37,7 +38,7 @@ struct AgentUsageLimitChip: Identifiable, Equatable {
     static func chips(in scope: AgentUsageScope, now: Date = .now) -> [Self] {
         let groups = scope.included.flatMap { host -> [[Self]] in
             let chips = AgentUsageLimitsCard.readings(for: host.report).compactMap { card in
-                chip(card, hostID: host.id, hostName: host.name, now: now)
+                chip(card, hostID: host.id, hostName: host.name, isRefreshing: host.isRefreshingLimits, now: now)
             }
             return chips.contains { $0.account != nil } ? [chips] : chips.map { [$0] }
         }
@@ -65,7 +66,9 @@ struct AgentUsageLimitChip: Identifiable, Equatable {
     }
 
     /// A card's chip; turned-off limits read nothing.
-    private static func chip(_ card: AgentUsageLimitsCard, hostID: Host.ID, hostName: String, now: Date) -> Self? {
+    private static func chip(
+        _ card: AgentUsageLimitsCard, hostID: Host.ID, hostName: String, isRefreshing: Bool, now: Date
+    ) -> Self? {
         switch card {
         case .unread(_, let program, let account, let reason):
             return Self(hostID: hostID, hostName: hostName, program: program, account: account, percent: nil,
@@ -77,21 +80,41 @@ struct AgentUsageLimitChip: Identifiable, Equatable {
                     && AgentUsageLimitsView.date(window.resetsAt).map { $0 > now } != false
             }
             let tightest = live.max { ($0.usedPercent ?? 0) < ($1.usedPercent ?? 0) }
-            let title: String
-            if let tightest, limits.state == "ok" || limits.state == "throttled" {
-                title = AgentUsageLimitsView.windowName(tightest, program: program)
-            } else if limits.state == "unavailable" && limits.reason == "notReadYet" {
-                title = String(localized: "Reading…")
-            } else {
-                title = String(localized: "Unavailable")
-            }
             let isLive = limits.state == "ok" || limits.state == "throttled"
+            let title: String
+            let percent: Double?
+            let resetsAt: Date?
+            let isLoading: Bool
+            if let tightest, isLive {
+                percent = tightest.usedPercent
+                title = AgentUsageLimitsView.windowName(tightest, program: program)
+                resetsAt = AgentUsageLimitsView.date(tightest.resetsAt)
+                isLoading = false
+            } else if (limits.state == "unavailable" && limits.reason == "notReadYet")
+                || (isRefreshing && limits.reason != "singleSignIn")
+            {
+                percent = nil
+                title = String(localized: "Reading…")
+                resetsAt = nil
+                isLoading = true
+            } else if isLive && !(limits.windows ?? []).isEmpty {
+                percent = nil
+                title = String(localized: "Expired")
+                resetsAt = nil
+                isLoading = false
+            } else {
+                percent = nil
+                title = String(localized: "Unavailable")
+                resetsAt = nil
+                isLoading = false
+            }
             return Self(
                 hostID: hostID, hostName: hostName, program: program, account: account,
-                percent: isLive ? tightest?.usedPercent : nil,
+                percent: percent,
                 title: title,
-                resetsAt: isLive ? AgentUsageLimitsView.date(tightest?.resetsAt) : nil,
-                cardID: card.id)
+                resetsAt: resetsAt,
+                cardID: card.id,
+                isLoading: isLoading)
         }
     }
 }
@@ -114,6 +137,9 @@ struct AgentUsageLimitChipView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
                         .minimumScaleFactor(0.7)
+                } else if chip.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
                 }
             }
             .frame(width: 36, height: 36)
@@ -139,7 +165,6 @@ struct AgentUsageLimitChipView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Neutral until a window runs low.
     private func ringColor(_ percent: Double) -> Color {
         if percent >= 90 { return .red }
         if percent >= 70 { return .orange }
@@ -147,8 +172,49 @@ struct AgentUsageLimitChipView: View {
     }
 }
 
-struct AgentUsageBreakdown: View {
-    enum Kind: String, CaseIterable, Identifiable {
+struct AgentUsageLimitChipPlaceholder: View {
+    let title: String
+    let window: String
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Circle()
+                .stroke(Color(uiColor: .tertiarySystemFill), lineWidth: 3.5)
+                .frame(width: 36, height: 36)
+                .agentUsageShimmer()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.primary.opacity(0.18)).frame(width: 7, height: 7)
+                    Text(verbatim: title)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Text(verbatim: window)
+                    .font(.subheadline.weight(.semibold))
+            }
+            .lineLimit(1)
+            .redacted(reason: .placeholder)
+            .agentUsageShimmer()
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 14)
+        .frame(height: 56)
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+            in: .rect(cornerRadius: 18, style: .continuous))
+        .accessibilityHidden(true)
+    }
+}
+
+struct AgentUsageBreakdown: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.scope == rhs.scope
+            && lhs.kind == rhs.kind
+            && lhs.metric == rhs.metric
+            && lhs.period == rhs.period
+            && lhs.limit == rhs.limit
+    }
+
+    enum Kind: String, CaseIterable, Identifiable, Sendable {
         case models, directories, days
         var id: Self { self }
         var title: String {
@@ -343,6 +409,42 @@ struct AgentUsageBreakdown: View {
     }
 }
 
+struct AgentUsageBreakdownPlaceholder: View {
+    var rowCount = 4
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(0..<rowCount, id: \.self) { index in
+                if index > 0 { Divider().padding(.leading, 18) }
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color.primary.opacity(0.18))
+                            .frame(width: 8, height: 8)
+                        Text(verbatim: "claude-sonnet-4-5")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(verbatim: "US$0,000.00")
+                                .font(.subheadline.weight(.semibold))
+                            Text(verbatim: "00% · 000M tokens")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .monospacedDigit()
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(minHeight: 56)
+                .redacted(reason: .placeholder)
+                .agentUsageShimmer()
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct AgentUsagePartsBar: View {
     let parts: [AgentUsageScope.ProgramPart]
     let metric: AgentUsageMetric
@@ -486,7 +588,7 @@ struct AgentUsageDaySheet: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("By program").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(scope.programs) { program in
-                let summary = program.daily.first { $0.date == selection.day }?.summary
+                let summary = program.dailyEntry(for: selection.day)?.summary
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Circle().fill(AgentUsageStyle.color(for: program.program)).frame(width: 8, height: 8)
@@ -714,7 +816,7 @@ struct AgentUsageHostLimits: View {
     var style = AgentUsageLimitsView.Style.rows
 
     var body: some View {
-        if case .available(let report) = entry.store.state, entry.isConnected {
+        if case .available(let report) = entry.store.state, entry.isConnected, !entry.store.isInitialLoading {
             let cards = AgentUsageLimitsCard.readings(for: report)
             ForEach(Array(cards.enumerated()), id: \.element.id) { @Sendable index, card in
                 MainActorContent { section(card, isFirst: index == 0) }
@@ -722,7 +824,9 @@ struct AgentUsageHostLimits: View {
         } else {
             Section {
                 AgentUsageContent(
-                    state: entry.isConnected ? entry.store.state : .failed(String(localized: "Not connected")))
+                    state: !entry.isConnected
+                        ? .failed(String(localized: "Not connected"))
+                        : entry.store.isInitialLoading ? .loading : entry.store.state)
             } header: {
                 header
             }
@@ -746,7 +850,9 @@ struct AgentUsageHostLimits: View {
             case .limits(_, let program, let account, let limits):
                 VStack(alignment: .leading, spacing: 6) {
                     AgentUsageProgramTitle(program: program, account: account, plan: limits.plan)
-                    AgentUsageLimitsView(program: program, limits: limits, showsTitle: false, style: style)
+                    AgentUsageLimitsView(
+                        program: program, limits: limits, showsTitle: false, style: style,
+                        isRefreshing: entry.reading.isRefreshingLimits)
                 }
                 .padding(.vertical, 4)
             case .unread(_, let program, let account, let reason):

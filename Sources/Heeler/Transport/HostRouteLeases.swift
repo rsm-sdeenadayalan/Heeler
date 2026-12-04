@@ -18,7 +18,15 @@ struct HostRouteLease: Sendable {
 /// A route is an index into the Host's routes: its records each give the
 /// same route an id of their own.
 actor HostRouteLeases {
-    static let shared = HostRouteLeases()
+    static let shared = HostRouteLeases(defaults: .standard)
+
+    private static let persistedRoutesKey = "hostRouteLeases.lastWinningRoutes"
+    private static let maxPersistedRoutes = 64
+
+    private struct PersistedRouteEntry: Codable {
+        let host: HostMachine.Connection
+        let route: Int
+    }
 
     /// How long a route the Host was moved to stands with no connection on
     /// it, while the Host's Servers redial.
@@ -35,6 +43,7 @@ actor HostRouteLeases {
         var route: Int
         var holders: [UUID: Liveness] = [:]
         var standsUntil: ContinuousClock.Instant?
+        var isDiscoveryOnly = false
     }
 
     private struct DiscoveryWaiter {
@@ -62,14 +71,53 @@ actor HostRouteLeases {
 
     private var leases: [HostMachine.Connection: Lease] = [:]
     private var lastWinningRoutes: [HostMachine.Connection: Int] = [:]
+    private var hasLoadedPersistedRoutes = false
+    private nonisolated(unsafe) let defaults: UserDefaults?
     private var discoveries: [HostMachine.Connection: Discovery] = [:]
     private var pendingDiscoveryWaiters: Set<UUID> = []
     private var cancelledDiscoveryWaiters: Set<UUID> = []
     private var stashedConnections: [HostMachine.Connection: StashedConnection] = [:]
     private let now: @Sendable () -> ContinuousClock.Instant
 
-    init(now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+    init(
+        defaults: UserDefaults? = nil,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
+        self.defaults = defaults
         self.now = now
+    }
+
+    private func ensurePersistedRoutesLoaded() {
+        guard !hasLoadedPersistedRoutes else { return }
+        hasLoadedPersistedRoutes = true
+        guard let defaults,
+            let data = defaults.data(forKey: Self.persistedRoutesKey),
+            let entries = try? JSONDecoder().decode([PersistedRouteEntry].self, from: data)
+        else { return }
+        for entry in entries where entry.route >= 0 && lastWinningRoutes[entry.host] == nil {
+            lastWinningRoutes[entry.host] = entry.route
+        }
+    }
+
+    private func persistLastWinningRoutes() {
+        guard let defaults else { return }
+        if lastWinningRoutes.isEmpty {
+            defaults.removeObject(forKey: Self.persistedRoutesKey)
+            return
+        }
+        let entries = lastWinningRoutes.prefix(Self.maxPersistedRoutes).map {
+            PersistedRouteEntry(host: $0.key, route: $0.value)
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: Self.persistedRoutesKey)
+        }
+    }
+
+    private func recordLastWinningRoute(_ route: Int, for host: HostMachine.Connection) {
+        ensurePersistedRoutesLoaded()
+        guard lastWinningRoutes[host] != route else { return }
+        lastWinningRoutes[host] = route
+        persistLastWinningRoutes()
     }
 
     /// The route the Host's connections hold, or nil when none does and the
@@ -82,31 +130,48 @@ actor HostRouteLeases {
     /// The route that most recently connected to `host`, or nil when none is
     /// remembered (or `release` cleared it for a fresh race).
     func lastWinningRoute(for host: HostMachine.Connection) -> Int? {
-        lastWinningRoutes[host]
+        ensurePersistedRoutesLoaded()
+        return lastWinningRoutes[host]
     }
 
-    /// Records a connection that reached `route`, held for as long as
-    /// `isAlive` says. Returns the Host's route: `route` when the connection
-    /// now holds it, another when the Host settled there first and this
-    /// connection has to give way.
     func hold(
         _ route: Int, for host: HostMachine.Connection, while isAlive: @escaping Liveness
     ) async -> Int {
         await prune(host)
         if let lease = leases[host], lease.route != route {
-            lastWinningRoutes[host] = lease.route
+            recordLastWinningRoute(lease.route, for: host)
             return lease.route
         }
-        leases[host, default: Lease(route: route)].holders[UUID()] = isAlive
-        lastWinningRoutes[host] = route
+        var lease = leases[host] ?? Lease(route: route)
+        lease.holders[UUID()] = isAlive
+        if lease.isDiscoveryOnly {
+            lease.isDiscoveryOnly = false
+            lease.standsUntil = nil
+        }
+        leases[host] = lease
+        recordLastWinningRoute(route, for: host)
         return route
     }
 
-    /// Settles the Host on `route` whatever its connections hold. They are
-    /// on the route it leaves, so they hold nothing until they redial.
+    func publishDiscoveredRoute(_ route: Int, for host: HostMachine.Connection) {
+        if leases[host] == nil {
+            leases[host] = Lease(
+                route: route,
+                standsUntil: now().advanced(by: Self.moveGrace),
+                isDiscoveryOnly: true)
+        }
+        recordLastWinningRoute(route, for: host)
+        let settled = leases[host]?.route ?? route
+        if let discovery = discoveries.removeValue(forKey: host) {
+            for waiter in discovery.waiters {
+                waiter.continuation.resume(returning: settled)
+            }
+        }
+    }
+
     func move(_ host: HostMachine.Connection, to route: Int) {
         leases[host] = Lease(route: route, standsUntil: now().advanced(by: Self.moveGrace))
-        lastWinningRoutes[host] = route
+        recordLastWinningRoute(route, for: host)
         if let stashed = stashedConnections[host], stashed.route != route {
             discardStashedConnection(for: host)
         }
@@ -118,8 +183,11 @@ actor HostRouteLeases {
     }
 
     func release(_ host: HostMachine.Connection) {
+        ensurePersistedRoutesLoaded()
         leases[host] = nil
-        lastWinningRoutes[host] = nil
+        if lastWinningRoutes.removeValue(forKey: host) != nil {
+            persistLastWinningRoutes()
+        }
         discardStashedConnection(for: host)
     }
 
@@ -270,6 +338,9 @@ actor HostRouteLeases {
     }
 
     private func finishDiscovery(_ leader: UUID, for host: HostMachine.Connection, route: Int?) {
+        if route == nil, let lease = leases[host], lease.isDiscoveryOnly, lease.holders.isEmpty {
+            leases[host] = nil
+        }
         guard let discovery = discoveries[host], discovery.leader == leader else { return }
         discoveries[host] = nil
         for waiter in discovery.waiters {

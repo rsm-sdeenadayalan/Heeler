@@ -1,11 +1,13 @@
 import Foundation
+import Synchronization
 
 /// What a herdr-core Host offers the app, beside and never through the Herdr
 /// TUI `Transport` (ADR 0031). Connecting never starts a core: a Host with
 /// none running reads as `TransportError.herdrCoreNotRunning`.
 protocol HerdrCoreTransport: HostHelperConnection {
-    /// The route that won the dial; nil when there was only ever one way in.
     nonisolated var routeID: UUID? { get }
+
+    nonisolated var lastStreamActivity: ContinuousClock.Instant? { get }
 
     /// The Host's exec and SFTP services, on the same SSH connection.
     nonisolated var hostServices: any HostServices { get }
@@ -128,6 +130,8 @@ protocol HerdrCoreTransport: HostHelperConnection {
 }
 
 extension HerdrCoreTransport {
+    nonisolated var lastStreamActivity: ContinuousClock.Instant? { nil }
+
     func abandon() async {
         try? await close()
     }
@@ -260,8 +264,11 @@ enum WindowsHostExec: Sendable {
 /// `HeelerSSHTransport`; tests script the exec and hand over a fake socket.
 protocol HerdrCoreHostConnection: HostServices, HostHelperHost {
     nonisolated var routeID: UUID? { get }
+    nonisolated var skipsCorePlatformProbeForLocator: Bool { get }
 
     var isConnected: Bool { get async }
+
+    func seedPOSIXHome(_ home: String) async
 
     /// Which path this Host takes. A platform branch, known before any channel
     /// opens, so a Unix Host's refused channel can never lead to the Windows path.
@@ -306,6 +313,10 @@ protocol HerdrCoreHostConnection: HostServices, HostHelperHost {
 }
 
 extension HerdrCoreHostConnection {
+    nonisolated var skipsCorePlatformProbeForLocator: Bool { false }
+
+    func seedPOSIXHome(_ home: String) async {}
+
     func abandon() async {
         try? await close()
     }
@@ -325,16 +336,19 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
     private static let templateRunDeadline: Duration = .seconds(50)
 
     nonisolated let routeID: UUID?
+    nonisolated var lastStreamActivity: ContinuousClock.Instant? {
+        activeLinkBox.withLock { $0?.lastStreamActivity }
+    }
+    private nonisolated let activeLinkBox = Mutex<HerdrCoreLink?>(nil)
     nonisolated var hostServices: any HostServices { connection }
     nonisolated var hostHelperHost: any HostHelperHost { connection }
     private nonisolated let connection: any HerdrCoreHostConnection
     private let session: String
     private let nonce: @Sendable () -> String
     private let sleep: HerdrCoreLink.Sleep
-    /// Callers that race share one opening. A failed one is not kept, so the
-    /// next call looks at the Host again.
     private var opening: Task<Opened, any Error>?
     private var located: HerdrCoreLocator.Location?
+    private var hasValidatedLocation = false
     /// Answered once per connection. A failure is not kept.
     private var platform: HostPlatform?
     private var environmentCheck: EnvironmentCheck?
@@ -374,7 +388,43 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
 
     func locate() async throws -> HerdrCoreLocator.Location {
         let nonce = nonce()
+        if platform == nil, connection.skipsCorePlatformProbeForLocator {
+            let result: GitExecResult
+            do {
+                result = try await connection.runCoreLocator(
+                    try HerdrCoreLocator.script(session: session, nonce: nonce))
+            } catch is HerdrCoreLocator.SessionRefused {
+                throw TransportError.herdrCoreSessionNameRefused(
+                    reason: HerdrCoreSessionName.refusal(session) ?? "")
+            }
+            if result.exitStatus == 0,
+                !HerdrCoreLocator.wasCutShort(
+                    stdout: result.stdout, exitStatus: result.exitStatus, nonce: nonce),
+                let location = try? HerdrCoreLocator.parse(stdout: result.stdout, nonce: nonce),
+                !location.isNativeWindows
+            {
+                platform = .posix
+                located = location
+                if let home = location.home {
+                    await connection.seedPOSIXHome(home)
+                }
+                return location
+            }
+            if try await resolvedPlatform() != .nativeWindows {
+                return try await parseLocatorResult(result, nonce: nonce)
+            }
+            let windowsNonce = self.nonce()
+            let windowsResult = try await runLocator(nonce: windowsNonce)
+            return try await parseLocatorResult(windowsResult, nonce: windowsNonce)
+        }
         let result = try await runLocator(nonce: nonce)
+        return try await parseLocatorResult(result, nonce: nonce)
+    }
+
+    private func parseLocatorResult(
+        _ result: GitExecResult,
+        nonce: String
+    ) async throws -> HerdrCoreLocator.Location {
         if HerdrCoreLocator.wasCutShort(stdout: result.stdout, exitStatus: result.exitStatus, nonce: nonce) {
             throw TransportError.channelFailed(detail: String(localized: "Herdr Core: The locator was cut short."))
         }
@@ -385,6 +435,9 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
         do {
             let location = try HerdrCoreLocator.parse(stdout: result.stdout, nonce: nonce)
             located = location
+            if !location.isNativeWindows, let home = location.home {
+                await connection.seedPOSIXHome(home)
+            }
             return location
         } catch {
             throw TransportError.malformedResponse(
@@ -676,6 +729,7 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
     func close() async throws {
         let opening = opening
         self.opening = nil
+        activeLinkBox.withLock { $0 = nil }
         opening?.cancel()
         if let opened = try? await opening?.value { await opened.link.close() }
         for link in callLinks { await link.close() }
@@ -685,6 +739,7 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
     func abandon() async {
         let opening = opening
         self.opening = nil
+        activeLinkBox.withLock { $0 = nil }
         opening?.cancel()
         callLinks.removeAll()
         await connection.abandon()
@@ -739,36 +794,72 @@ actor HerdrCoreSSHTransport: HerdrCoreTransport {
         }
     }
 
-    /// `forOneCall` opens beside the shared link rather than as it, which only a
-    /// native Windows Host's exec can: a Unix link's channel holds the one events slot.
     private func establish(reusingLocation: Bool, forOneCall: Bool = false) async throws -> Opened {
+        let canTryCachedUnixLocation =
+            !reusingLocation && !forOneCall && hasValidatedLocation
+            && located != nil && located?.isNativeWindows == false
         let location: HerdrCoreLocator.Location
-        // A pipe is checked before every `connect`, since nothing else stands
-        // between a stopped core and that exec starting one.
+        let channel: any HeelerSSHAPIChannel
         if reusingLocation, let located, !located.isNativeWindows {
             location = located
+            _ = try Self.installedExecutable(at: location)
+            guard location.fitsSocketPathLimit else {
+                throw TransportError.herdrCoreSocketPathTooLong(
+                    path: location.socketPath, limit: location.socketPathLimit)
+            }
+            guard !forOneCall || location.isNativeWindows else {
+                throw TransportError.hostFeatureUnavailable(
+                    feature: String(localized: "A core call on a link of its own"))
+            }
+            channel = try await openChannel(to: location, forOneCall: forOneCall)
+        } else if canTryCachedUnixLocation, let cached = located {
+            do {
+                _ = try Self.installedExecutable(at: cached)
+                guard cached.fitsSocketPathLimit else {
+                    throw TransportError.herdrCoreSocketPathTooLong(
+                        path: cached.socketPath, limit: cached.socketPathLimit)
+                }
+                channel = try await connection.openCoreLinkChannel(socketPath: cached.socketPath)
+                location = cached
+            } catch TransportError.streamLocalOpenFailed {
+                hasValidatedLocation = false
+                let refreshed = try await locate()
+                _ = try Self.installedExecutable(at: refreshed)
+                guard refreshed.fitsSocketPathLimit else {
+                    throw TransportError.herdrCoreSocketPathTooLong(
+                        path: refreshed.socketPath, limit: refreshed.socketPathLimit)
+                }
+                channel = try await openChannel(to: refreshed, forOneCall: forOneCall)
+                location = refreshed
+            }
         } else {
             location = try await locate()
+            _ = try Self.installedExecutable(at: location)
+            guard location.fitsSocketPathLimit else {
+                throw TransportError.herdrCoreSocketPathTooLong(
+                    path: location.socketPath, limit: location.socketPathLimit)
+            }
+            guard !forOneCall || location.isNativeWindows else {
+                throw TransportError.hostFeatureUnavailable(
+                    feature: String(localized: "A core call on a link of its own"))
+            }
+            channel = try await openChannel(to: location, forOneCall: forOneCall)
         }
         let executablePath = try Self.installedExecutable(at: location)
-        guard location.fitsSocketPathLimit else {
-            throw TransportError.herdrCoreSocketPathTooLong(
-                path: location.socketPath, limit: location.socketPathLimit)
-        }
-        guard !forOneCall || location.isNativeWindows else {
-            throw TransportError.hostFeatureUnavailable(
-                feature: String(localized: "A core call on a link of its own"))
-        }
-        let channel = try await openChannel(to: location, forOneCall: forOneCall)
         do {
             let (link, info) = try await HerdrCoreLink.connect(
-                over: channel, helloDeadline: Self.callDeadline, sleep: sleep)
+                over: channel,
+                helloDeadline: Self.callDeadline,
+                sleep: sleep,
+                creditBatchThreshold: HerdrCoreFrame.initialCredit / 4)
+            if !forOneCall {
+                hasValidatedLocation = !location.isNativeWindows
+                activeLinkBox.withLock { $0 = link }
+            }
             return Opened(link: link, info: info, executablePath: executablePath)
         } catch is HerdrCoreUpdateRequired {
             throw TransportError.herdrCoreUpdateRequired(command: Self.updateCommand(executablePath))
         } catch TransportError.channelFailed(detail: HerdrCoreLink.closedDetail) where location.isNativeWindows {
-            // `cmd` prints the marker before it runs `connect`, so this is `connect`
-            // itself ending. Its stderr does not reach here, so why stays unknown.
             throw TransportError.channelFailed(
                 detail: String(localized: "herdr-core connect exited before answering hello."))
         }

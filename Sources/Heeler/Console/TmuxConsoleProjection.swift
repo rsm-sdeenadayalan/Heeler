@@ -39,6 +39,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     /// Until the server that answered has listed its panes, nothing says what
     /// the Host runs.
     private(set) var isAwaitingSnapshot = true
+    var isAwaitingCheckouts: Bool { checkoutTask != nil }
 
     let syncError: String? = nil
     private(set) var leakedEnvironmentNames: Set<String> = []
@@ -78,6 +79,7 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
     private var knownCheckouts: [String: HostCheckout] = [:]
     /// A newer inventory supersedes a checkout read still on its way.
     private var checkoutRefresh = 0
+    private var checkoutTask: Task<Void, Never>?
     private var worktreesBeingRemoved: Set<WorktreeIdentity> = []
     /// Per-instance Chat binding revisions and dropped candidate picks (ADRs 0034 and 0044).
     private var inventoryReplacements: UInt64 = 0
@@ -200,9 +202,11 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         consumeTask?.cancel()
         latencyTask?.cancel()
         pickRemoval?.cancel()
+        checkoutTask?.cancel()
         consumeTask = nil
         latencyTask = nil
         pickRemoval = nil
+        checkoutTask = nil
         endLaunchWatches()
         Task { [session] in await session.end() }
     }
@@ -401,6 +405,8 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         leakedEnvironmentNames = []
         titleRenameTokens = [:]
         lastReconcileSignature = nil
+        checkoutTask?.cancel()
+        checkoutTask = nil
     }
 
     /// Each snapshot is the whole inventory, so nothing is carried over. Its
@@ -1070,24 +1076,40 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         guard !missing.isEmpty else { return }
         checkoutRefresh &+= 1
         let generation = checkoutRefresh
-        Task { [weak self] in
+        checkoutTask?.cancel()
+        checkoutTask = Task { [weak self] in
             await self?.fetchCheckouts(missing, generation: generation)
         }
     }
 
     private func fetchCheckouts(_ directories: [String], generation: Int) async {
-        guard !hasEnded else { return }
-        guard let services = try? await session.withTransport({ $0.hostServices }) else { return }
-        let answers = try? await gitGate.run { try await services.checkouts(for: directories) }
-        guard let answers, generation == checkoutRefresh, !hasEnded else { return }
-        var noted = false
-        for (asked, checkout) in answers {
-            knownCheckouts[asked] = checkout
-            knownCheckouts[checkout.root] = checkout
-            noted = true
+        defer {
+            if generation == checkoutRefresh {
+                checkoutTask = nil
+            }
         }
-        guard noted else { return }
-        rebuildRows()
+        guard !hasEnded else { return }
+        guard let services = try? await session.withTransport({ $0.hostServices }) else {
+            if generation == checkoutRefresh {
+                checkoutTask = nil
+                onChange()
+            }
+            return
+        }
+        let answers = try? await gitGate.run { try await services.checkouts(for: directories) }
+        guard generation == checkoutRefresh, !hasEnded else { return }
+        checkoutTask = nil
+        var noted = false
+        if let answers {
+            for (asked, checkout) in answers {
+                knownCheckouts[asked] = checkout
+                knownCheckouts[checkout.root] = checkout
+                noted = true
+            }
+        }
+        if noted {
+            rebuildRows()
+        }
         onChange()
     }
 
@@ -1444,7 +1466,83 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
         if let current = inventoryCore, current != captured.instance.id {
             throw TransportError.tmuxServerGone
         }
-        return ANSIScreenDecoder.decode(captured.text)
+        let text = captured.text
+        return await Task.detached(priority: .userInitiated) {
+            ANSIScreenDecoder.decode(text)
+        }.value
+    }
+
+    func capturePaneScreens(_ paneIDs: [String]) async throws -> [String: ANSIScreen] {
+        guard !paneIDs.isEmpty else { return [:] }
+        if paneIDs.count == 1, let single = paneIDs.first {
+            return [single: try await capturePaneScreen(single)]
+        }
+        let paths = try runningPaths()
+        let boundary = "__HEELER_PANE_\(UUID().uuidString)__"
+        let missing = "__HEELER_MISSING_\(UUID().uuidString)__"
+        let quotedPanes = paneIDs.map(HerdrCoreLocator.quoted).joined(separator: " ")
+        let script = """
+            t=\(HerdrCoreLocator.quoted(paths.executable))
+            s=\(HerdrCoreLocator.quoted(paths.socket))
+            "$t" -N -S "$s" display-message -p '#{pid}:#{start_time}' || exit "$?"
+            for p in \(quotedPanes); do
+              printf '\\n%s:%s\\n' \(HerdrCoreLocator.quoted(boundary)) "$p"
+              "$t" -N -S "$s" capture-pane -e -p -t "$p" 2>/dev/null || printf '%s\\n' \(HerdrCoreLocator.quoted(missing))
+            done
+
+            """
+        let result = try await session.withTransport { transport in
+            try await transport.runTmuxScript(Data(script.utf8), throughLoginShell: false)
+        }
+        guard result.exitStatus == 0 else {
+            throw TransportError.tmuxServerGone
+        }
+        let expectedCore = inventoryCore
+        let stdout = result.stdout
+        let parsed = await Task.detached(priority: .userInitiated) { () -> (TmuxServerInstance?, [String: ANSIScreen]) in
+            let raw = String(decoding: stdout, as: UTF8.self)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+            let headerEnd = raw.firstIndex(of: "\n") ?? raw.endIndex
+            let header = raw[..<headerEnd].trimmingCharacters(in: .whitespaces)
+            let headerParts = header.split(separator: ":", maxSplits: 1)
+            let instance: TmuxServerInstance?
+            if headerParts.count == 2,
+                let pid = Int(headerParts[0]), pid > 0,
+                let startTime = Int(headerParts[1]), startTime > 0
+            {
+                instance = TmuxServerInstance(pid: pid, startTime: startTime)
+            } else {
+                instance = nil
+            }
+            guard let instance else { return (nil, [:]) }
+            if let expectedCore, expectedCore != instance.id {
+                return (instance, [:])
+            }
+            let marker = "\n\(boundary):"
+            var screens: [String: ANSIScreen] = [:]
+            var cursor = headerEnd
+            while let markerRange = raw.range(of: marker, range: cursor..<raw.endIndex) {
+                let paneStart = markerRange.upperBound
+                guard let lineEnd = raw[paneStart...].firstIndex(of: "\n") else { break }
+                let paneID = String(raw[paneStart..<lineEnd])
+                let contentStart = raw.index(after: lineEnd)
+                let nextRange = raw.range(of: marker, range: contentStart..<raw.endIndex)
+                let contentEnd = nextRange?.lowerBound ?? raw.endIndex
+                let body = String(raw[contentStart..<contentEnd])
+                if body.trimmingCharacters(in: .whitespacesAndNewlines) != missing {
+                    screens[paneID] = ANSIScreenDecoder.decode(body)
+                }
+                cursor = nextRange?.lowerBound ?? raw.endIndex
+            }
+            return (instance, screens)
+        }.value
+        guard let instance = parsed.0 else {
+            throw TransportError.malformedResponse(String(localized: "Tmux: The Pane's screen could not be read."))
+        }
+        if let current = inventoryCore, current != instance.id {
+            throw TransportError.tmuxServerGone
+        }
+        return parsed.1
     }
 
     /// Opens Chat's own size-less Attach to `paneID` (ADR 0045). Never asks for a
@@ -1851,6 +1949,13 @@ final class TmuxConsoleProjection: ConsoleHostProjection {
             })
         files.scanConversations = { request in
             try await session.withTransport { $0.hostServices }.scanConversations(request)
+        }
+        files.readHeadAndTail = { path, headBytes, tailBytes, expectedSize in
+            try await session.withTransport { $0.hostServices }.readHostFileHeadAndTailResult(
+                path: path,
+                headBytes: headBytes,
+                tailBytes: tailBytes,
+                expectedSize: expectedSize)
         }
         return files
     }

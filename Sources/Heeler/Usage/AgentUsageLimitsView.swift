@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 
 /// Program-reported account windows, kept separate from the Host's token totals.
@@ -17,6 +18,7 @@ struct AgentUsageLimitsView: View {
     /// The Usage Limits sheet names the section itself.
     var showsTitle = true
     var style = Style.detailed
+    var isRefreshing = false
     @Environment(\.locale) private var locale
 
     var body: some View {
@@ -27,12 +29,28 @@ struct AgentUsageLimitsView: View {
         }
     }
 
+    private func hasLiveWindow(now: Date) -> Bool {
+        (limits.windows ?? []).contains { window in
+            !window.expired && window.usedPercent != nil
+                && date(window.resetsAt).map { $0 > now } != false
+        }
+    }
+
     private func content(now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let showsLoading = (limits.state == "unavailable" && limits.reason == "notReadYet")
+            || (isRefreshing && limits.state != "disabled" && limits.reason != "singleSignIn"
+                && !((limits.state == "ok" || limits.state == "throttled") && hasLiveWindow(now: now)))
+        return VStack(alignment: .leading, spacing: 8) {
             if showsTitle {
                 Text("Usage Limits").font(.subheadline.weight(.semibold))
             }
-            if limits.state == "ok" || limits.state == "throttled" {
+            if showsLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Reading Usage Limits…")
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
+            } else if limits.state == "ok" || limits.state == "throttled" {
                 if limits.state == "throttled" {
                     Text("Last reading · \(retrySummary)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -65,13 +83,6 @@ struct AgentUsageLimitsView: View {
                         }
                     }
                 }
-            } else if limits.state == "unavailable" && limits.reason == "notReadYet" {
-                // Readings follow the Token Usage scan; nothing is known yet.
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Reading Usage Limits…")
-                }
-                .font(.subheadline).foregroundStyle(.secondary)
             } else {
                 Text(unavailableMessage)
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -263,11 +274,29 @@ struct AgentUsageLimitsView: View {
         }
     }
 
+    private enum CachedDate: Sendable {
+        case valid(Date)
+        case invalid
+    }
+
+    private nonisolated static let isoFractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private nonisolated static let isoPlainStyle = Date.ISO8601FormatStyle()
+    private nonisolated static let dateCache = OSAllocatedUnfairLock<[String: CachedDate]>(initialState: [:])
+    private static var relativeFormatters: [String: RelativeDateTimeFormatter] = [:]
+
     private func sourceSummary(now: Date) -> String? {
         guard let observed = date(limits.observedAt) else { return nil }
-        let relative = RelativeDateTimeFormatter()
-        relative.locale = locale
-        relative.unitsStyle = .full
+        let localeID = locale.identifier
+        let relative: RelativeDateTimeFormatter
+        if let cached = Self.relativeFormatters[localeID] {
+            relative = cached
+        } else {
+            let created = RelativeDateTimeFormatter()
+            created.locale = locale
+            created.unitsStyle = .full
+            Self.relativeFormatters[localeID] = created
+            relative = created
+        }
         let age = relative.localizedString(for: observed, relativeTo: now)
         if limits.source == "lastSession" {
             return String(localized: "Last session · as of \(timestamp(observed)) (\(age))")
@@ -283,11 +312,21 @@ struct AgentUsageLimitsView: View {
 
     nonisolated static func date(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let result = formatter.date(from: value) { return result }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
+        if let cached = dateCache.withLock({ $0[value] }) {
+            switch cached {
+            case .valid(let date): return date
+            case .invalid: return nil
+            }
+        }
+        let parsed =
+            (try? Date(value, strategy: isoFractionalStyle))
+            ?? (try? Date(value, strategy: isoPlainStyle))
+        let entry: CachedDate = parsed.map(CachedDate.valid) ?? .invalid
+        dateCache.withLock { cache in
+            if cache.count >= 512 { cache.removeAll(keepingCapacity: true) }
+            cache[value] = entry
+        }
+        return parsed
     }
 }
 

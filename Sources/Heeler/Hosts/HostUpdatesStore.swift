@@ -35,6 +35,7 @@ final class HostUpdatesStore {
             HelperOutcome()
         }
         var sleep: @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+        var updateHelperWithReading: (@MainActor @Sendable (Host, _ repairing: Bool, _ current: HostHelperReading?) async -> HelperOutcome)? = nil
     }
 
     /// How long the prompt waits for the first Hosts to connect and be read,
@@ -65,6 +66,11 @@ final class HostUpdatesStore {
     @ObservationIgnored private var readsInFlight = 0
     @ObservationIgnored private var openPages = 0
     @ObservationIgnored private var promptDecided = false
+    @ObservationIgnored private var promptWakeWaiter: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var promptWindowExpired = false
+    @ObservationIgnored private var pluginNotedAt: [Host.ID: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var helperNotedAt: [HostMachine.ID: ContinuousClock.Instant] = [:]
+    private static let freshNotedReadingAge: Duration = .seconds(30)
 
     @ObservationIgnored private let hosts: @MainActor () -> [Host]
     @ObservationIgnored private let isReachable: @MainActor (Host.ID) -> Bool
@@ -102,6 +108,9 @@ final class HostUpdatesStore {
     // MARK: Reading
 
     var snapshot: HostUpdatesSnapshot {
+        if plugins.isEmpty, helpers.isEmpty, run == .idle {
+            return HostUpdatesSnapshot(groups: [], run: .idle)
+        }
         let groups = HostMachine.grouped(hosts()).compactMap { machine -> HostUpdatesSnapshot.Group? in
             let items = baseItems(of: machine).map { overlaid($0) }
             return items.isEmpty ? nil : HostUpdatesSnapshot.Group(id: machine.id, name: machine.name, items: items)
@@ -119,12 +128,13 @@ final class HostUpdatesStore {
     }
 
     private func helperItem(of machine: HostMachine) -> HostUpdateItem? {
+        guard let reading = helpers[machine.id], reading.unsupportedPlatform == nil else { return nil }
         let records = machine.servers.filter(\.serverKind.usesHostHelper)
         guard let record = records.first(where: { isReachable($0.id) }) ?? records.first else { return nil }
         var kinds: [String] = []
         for kind in records.map(\.serverKind.displayName) where !kinds.contains(kind) { kinds.append(kind) }
         return HostUpdateItem.helper(
-            helpers[machine.id], on: machine.id, through: record, scope: kinds.joined(separator: ", "))
+            reading, on: machine.id, through: record, scope: kinds.joined(separator: ", "))
     }
 
     /// An update's mark holds only while the reading under it still fits:
@@ -147,43 +157,64 @@ final class HostUpdatesStore {
         return item
     }
 
-    /// These Servers' connections came up: each is asked once what it holds.
     func hostsDidConnect(_ ids: [Host.ID]) async {
         let ids = Set(ids)
-        await read(hosts().filter { ids.contains($0.id) })
+        await read(hosts().filter { ids.contains($0.id) }, skipFresh: true)
     }
 
-    /// Asks every Host in reach again.
     func refresh() async {
         await read(hosts().filter { isReachable($0.id) })
     }
 
-    /// A Helper changed from its Server's page, which shares none of its
-    /// readings.
     func helpersDidChange() {
         Task { await read(hosts().filter { $0.serverKind.usesHostHelper && isReachable($0.id) }) }
     }
 
-    /// A plugin as its Server's page read it, or changed it. A read that
-    /// could not say leaves the last one in place.
+    func helperDidChange(on machine: HostMachine.ID, reading: HostHelperReading?) {
+        if let reading {
+            guard hosts().contains(where: { HostMachine.Connection($0) == machine && $0.serverKind.usesHostHelper }) else {
+                return
+            }
+            helpers[machine] = reading
+            helperNotedAt[machine] = .now
+            if readsInFlight == 0 { wakePromptWaiter() }
+            return
+        }
+        Task {
+            await read(hosts().filter {
+                HostMachine.Connection($0) == machine && $0.serverKind.usesHostHelper && isReachable($0.id)
+            })
+        }
+    }
+
     func notePlugin(_ status: HeelerPluginStatus, for id: Host.ID) {
         switch status {
         case .installed, .notInstalled, .unsupportedPlatform:
             guard hosts().contains(where: { $0.id == id }) else { return }
             plugins[id] = status
+            pluginNotedAt[id] = .now
+            if readsInFlight == 0 { wakePromptWaiter() }
         case .checking, .unsupportedServerKind, .unavailable:
             break
         }
     }
 
-    /// The catalog changed: what was read of a Host that is gone, or reached
-    /// another way now, goes with it.
+    func noteHelper(_ reading: HostHelperReading, for id: Host.ID) {
+        guard let record = hosts().first(where: { $0.id == id && $0.serverKind.usesHostHelper }) else { return }
+        let machine = HostMachine.Connection(record)
+        helpers[machine] = reading
+        helperNotedAt[machine] = .now
+        if readsInFlight == 0 { wakePromptWaiter() }
+    }
+
     func catalogDidChange() {
         let hosts = hosts()
         let records = Set(hosts.map(\.id))
         let machines = Set(hosts.map(HostMachine.Connection.init))
         plugins = plugins.filter { records.contains($0.key) }
         helpers = helpers.filter { machines.contains($0.key) }
+        pluginNotedAt = pluginNotedAt.filter { records.contains($0.key) }
+        helperNotedAt = helperNotedAt.filter { machines.contains($0.key) }
         progress = progress.filter { entry in
             switch entry.key {
             case .plugin(let id): records.contains(id)
@@ -197,17 +228,33 @@ final class HostUpdatesStore {
         case helper(HostMachine.ID, HostHelperReading?)
     }
 
-    private func read(_ records: [Host]) async {
-        let pluginRecords = records.filter { $0.serverKind == .herdrTUI }
-        // One read answers for a Host, whichever of its Servers carries it.
+    private func read(_ records: [Host], skipFresh: Bool = false) async {
+        let now = ContinuousClock.now
+        let pluginRecords = records.filter { record in
+            guard record.serverKind == .herdrTUI else { return false }
+            if skipFresh, plugins[record.id] != nil, let notedAt = pluginNotedAt[record.id],
+                notedAt.duration(to: now) < Self.freshNotedReadingAge
+            {
+                return false
+            }
+            return true
+        }
         var helperRecords: [HostMachine.ID: Host] = [:]
         for record in records where record.serverKind.usesHostHelper {
             let machine = HostMachine.Connection(record)
+            if skipFresh, helpers[machine] != nil, let notedAt = helperNotedAt[machine],
+                notedAt.duration(to: now) < Self.freshNotedReadingAge
+            {
+                continue
+            }
             if helperRecords[machine] == nil { helperRecords[machine] = record }
         }
         guard !pluginRecords.isEmpty || !helperRecords.isEmpty else { return }
         readsInFlight += 1
-        defer { readsInFlight -= 1 }
+        defer {
+            readsInFlight -= 1
+            if readsInFlight == 0 { wakePromptWaiter() }
+        }
         let work = work
         await withTaskGroup(of: Read.self) { group in
             for record in pluginRecords {
@@ -223,6 +270,7 @@ final class HostUpdatesStore {
                 case .helper(let machine, let reading):
                     if let reading, hosts().contains(where: { HostMachine.Connection($0) == machine }) {
                         helpers[machine] = reading
+                        helperNotedAt[machine] = .now
                     }
                 }
             }
@@ -309,14 +357,23 @@ final class HostUpdatesStore {
                 failure: outcome.failure.map { HostUpdateFailure(message: $0.message, detail: $0.detail) },
                 isUncertain: outcome.isUncertain, wasRead: wasRead)
         case .helper:
-            let outcome = await work.updateHelper(record, job.repairing)
-            if let reading = outcome.readBack { helpers[machine] = reading }
+            let outcome =
+                if let updateWithReading = work.updateHelperWithReading {
+                    await updateWithReading(record, job.repairing, helpers[machine])
+                } else {
+                    await work.updateHelper(record, job.repairing)
+                }
+            if let reading = outcome.readBack {
+                helpers[machine] = reading
+                helperNotedAt[machine] = .now
+            }
             var wasRead = true
             if outcome.isUncertain {
                 progress[job.id] = .readingBack
                 await work.sleep(Self.readBackDelay)
                 if let reading = await work.readHelper(record.id) {
                     helpers[machine] = reading
+                    helperNotedAt[machine] = .now
                 } else {
                     wasRead = false
                 }
@@ -415,24 +472,60 @@ final class HostUpdatesStore {
 
     private var bundledVersions: String { "plugin \(bundledPlugin), helper \(bundledHelper)" }
 
-    /// Decides, once for this launch, whether the prompt is due. It waits for
-    /// the first Hosts to connect and be read, then looks for a short while
-    /// longer. A Host that connects after that reaches the card and the badge
-    /// only, and a launch that found nothing older leaves the question to the
-    /// next.
+    private var shouldShowPrompt: Bool {
+        readsInFlight == 0 && snapshot.items.contains(where: { $0.state == .updateAvailable })
+    }
+
+    private func wakePromptWaiter() {
+        let waiter = promptWakeWaiter
+        promptWakeWaiter = nil
+        waiter?.resume()
+    }
+
     func decidePrompt() async {
         guard !promptDecided else { return }
         promptDecided = true
         guard defaults.string(forKey: Self.promptedVersionsKey) != bundledVersions else { return }
         await work.sleep(promptTiming.grace)
-        var waited = Duration.zero
-        while waited < promptTiming.window {
-            if readsInFlight == 0, snapshot.items.contains(where: { $0.state == .updateAvailable }) {
+        if shouldShowPrompt {
+            isPromptDue = true
+            return
+        }
+        guard promptTiming.window > .zero else { return }
+        promptWindowExpired = false
+        let sleep = work.sleep
+        let window = promptTiming.window
+        let timeout = Task { @MainActor [weak self] in
+            await sleep(window)
+            guard !Task.isCancelled, let self else { return }
+            self.promptWindowExpired = true
+            self.wakePromptWaiter()
+        }
+        defer {
+            timeout.cancel()
+            promptWakeWaiter = nil
+        }
+        while !promptWindowExpired && !Task.isCancelled {
+            if shouldShowPrompt {
                 isPromptDue = true
                 return
             }
-            await work.sleep(promptTiming.poll)
-            waited += promptTiming.poll
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if self.promptWindowExpired || Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        self.promptWakeWaiter = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.wakePromptWaiter()
+                }
+            }
+        }
+        if shouldShowPrompt {
+            isPromptDue = true
         }
     }
 
@@ -445,17 +538,32 @@ final class HostUpdatesStore {
 }
 
 extension HostUpdatesStore.Work {
-    /// The app's: reads borrow the Console's connection to the Server, and
-    /// each update dials for itself with the catalog's credentials, declining
-    /// a key that still needs trusting. `helperDidChange` runs after a Helper
-    /// update has been read back, for what else follows the Helper.
     @MainActor
     static func app(
         console: ConsoleStore,
         dialing: HostOnboardingDependencies = HostOnboardingDependencies(),
-        helperDidChange: @escaping @MainActor @Sendable () -> Void = {}
+        helperDidChange: @escaping @MainActor @Sendable (HostMachine.ID, HostHelperReading?) -> Void = { _, _ in }
     ) -> Self {
-        Self(
+        let runHelperUpdate: @MainActor @Sendable (Host, Bool, HostHelperReading?) async -> HostUpdatesStore.HelperOutcome = { [weak console] host, repairing, current in
+            let machine = HostMachine.Connection(host)
+            let store = HostHelperStore.dialing(
+                host,
+                dependencies: dialing,
+                borrowConnection: { [weak console] in
+                    await console?.liveHostHelperConnection(for: machine, preferring: host.id)
+                })
+            let updated = await store.updateInstalled(repairing: repairing, over: current)
+            helperDidChange(machine, updated)
+            switch store.reading {
+            case .read(let reading):
+                return HostUpdatesStore.HelperOutcome(readBack: reading, failure: store.failure)
+            case .checking:
+                return HostUpdatesStore.HelperOutcome(failure: store.failure)
+            case .unavailable(let message):
+                return HostUpdatesStore.HelperOutcome(failure: store.failure ?? message, isUncertain: true)
+            }
+        }
+        return Self(
             readPlugin: { [weak console] id in
                 guard let console else { return .unavailable }
                 do {
@@ -477,28 +585,20 @@ extension HostUpdatesStore.Work {
                 ).update()
             },
             updateHelper: { host, repairing in
-                let store = HostHelperStore.dialing(host, dependencies: dialing)
-                await store.updateInstalled(repairing: repairing)
-                helperDidChange()
-                switch store.reading {
-                case .read(let reading):
-                    return HostUpdatesStore.HelperOutcome(readBack: reading, failure: store.failure)
-                case .checking:
-                    // It never reached the Host.
-                    return HostUpdatesStore.HelperOutcome(failure: store.failure)
-                case .unavailable(let message):
-                    return HostUpdatesStore.HelperOutcome(failure: store.failure ?? message, isUncertain: true)
-                }
+                await runHelperUpdate(host, repairing, nil)
+            },
+            updateHelperWithReading: { host, repairing, current in
+                await runHelperUpdate(host, repairing, current)
             })
     }
 }
 
 extension HostHelperStore {
-    /// A Helper's store for an action with no Server's page behind it: it
-    /// dials `host` as that page would once its checks had settled the Host
-    /// key, so a key that still needs trusting is declined.
     static func dialing(
-        _ host: Host, dependencies: HostOnboardingDependencies, overlays: OverlayNetworkRuntime = .shared
+        _ host: Host,
+        dependencies: HostOnboardingDependencies,
+        overlays: OverlayNetworkRuntime = .shared,
+        borrowConnection: @escaping @Sendable () async -> (any HostHelperConnection)? = { nil }
     ) -> HostHelperStore {
         let connector = dependencies.connector
         let knownHosts = dependencies.knownHosts
@@ -514,6 +614,7 @@ extension HostHelperStore {
                 }
                 return try await connector.connectCore(settings: settings)
             },
+            borrowConnection: borrowConnection,
             tmuxPaths: { host.storedTmuxPaths },
             rexSocket: { host.rexSocket })
     }
