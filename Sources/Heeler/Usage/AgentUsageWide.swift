@@ -20,21 +20,22 @@ struct AgentUsageBreakdownTable: View, Equatable {
     }
 
     private var showsHost: Bool { kind == .directories && scope.included.count > 1 }
+    private var showsDisclosure: Bool { kind == .directories }
 
     var body: some View {
-        let rows = AgentUsageBreakdown.rows(
+        let summary = AgentUsageBreakdown.rowSummary(
             kind, in: scope, period: period, metric: metric, locale: locale, calendar: calendar)
-        let largest = rows.map { metric.value(of: $0.summary) }.max() ?? 0
+        let rows = summary.rows
         VStack(spacing: 0) {
             line(rank: Text("#"), name: Text(kind == .models ? "Model" : kind == .directories ? "Directory" : "Day"),
-                host: Text("Host"), cost: Text("Est. cost"), tokens: Text("Tokens"))
+                host: Text("Host"), cost: Text("Est. cost"), tokens: Text("Tokens"), disclosure: false)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 8)
                 .accessibilityHidden(true)
             ForEach(Array(rows.prefix(limit).enumerated()), id: \.element.id) { index, row in
                 Divider()
-                rowView(row, rank: index + 1, largest: largest)
+                rowView(row, rank: index + 1, summary: summary)
             }
             if rows.isEmpty {
                 Divider()
@@ -47,12 +48,9 @@ struct AgentUsageBreakdownTable: View, Equatable {
             HStack {
                 if rows.count > limit {
                     NavigationLink(kind.showAll(rows.count)) {
-                        List {
-                            AgentUsageBreakdown(scope: scope, kind: kind, metric: metric, period: period)
-                        }
-                        .navigationTitle(
-                            AgentUsageBreakdown.title(kind, period: period, locale: locale, calendar: calendar))
-                        .navigationBarTitleDisplayMode(.inline)
+                        AgentUsageBreakdownPage(
+                            scope: scope, kind: kind, metric: metric, period: period,
+                            title: AgentUsageBreakdown.title(kind, period: period, locale: locale, calendar: calendar))
                     }
                 }
                 Spacer(minLength: 8)
@@ -62,9 +60,25 @@ struct AgentUsageBreakdownTable: View, Equatable {
         }
     }
 
-    private func rowView(_ row: AgentUsageBreakdown.Row, rank: Int, largest: Double) -> some View {
-        // The bar under a name is relative to the largest row's.
-        let share = largest > 0 ? metric.value(of: row.summary) / largest : 0
+    @ViewBuilder
+    private func rowView(_ row: AgentUsageBreakdown.Row, rank: Int, summary: AgentUsageBreakdown.RowSummary) -> some View {
+        if !row.hasChildren {
+            rowContent(row, rank: rank, summary: summary)
+        } else {
+            NavigationLink {
+                AgentUsageBreakdownPage(
+                    scope: scope, kind: kind, metric: metric, period: period, directory: row.id,
+                    title: AgentUsageBreakdown.directoryTitle(row.title, period: period, locale: locale, calendar: calendar))
+            } label: {
+                rowContent(row, rank: rank, summary: summary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func rowContent(_ row: AgentUsageBreakdown.Row, rank: Int, summary: AgentUsageBreakdown.RowSummary) -> some View {
+        let formatted = summary.formatted(for: row, locale: locale)
+        let share = formatted.barShare
         let color = row.program.map(AgentUsageStyle.color(for:)) ?? Color.secondary
         let name = HStack(spacing: 8) {
             Circle().fill(color).frame(width: 8, height: 8).opacity(row.program == nil ? 0 : 1)
@@ -75,6 +89,7 @@ struct AgentUsageBreakdownTable: View, Equatable {
                     .textSelection(.enabled)
                 if let parts = row.parts {
                     AgentUsagePartsBar(parts: parts, metric: metric, share: max(share, 3 / 32), height: 2)
+                        .equatable()
                         .frame(width: 32)
                 } else {
                     color.frame(width: max(32 * share, 3), height: 2)
@@ -88,15 +103,17 @@ struct AgentUsageBreakdownTable: View, Equatable {
             name: name,
             host: Text(row.host ?? "").foregroundStyle(.secondary),
             cost: Text(AgentUsageStyle.cost(row.summary.estimatedCostUSD, locale: locale)).fontWeight(.semibold),
-            tokens: Text(AgentUsageStyle.tokens(row.summary.tokens.total, locale: locale)).foregroundStyle(.secondary))
+            tokens: Text(AgentUsageStyle.tokens(row.summary.tokens.total, locale: locale)).foregroundStyle(.secondary),
+            disclosure: row.hasChildren)
             .font(.body)
             .frame(minHeight: 44)
+            .contentShape(.rect)
             .accessibilityElement(children: .combine)
-            .accessibilityValue(AgentUsageBreakdown.partsDescription(row.parts, metric: metric, locale: locale))
+            .accessibilityValue(formatted.accessibilityParts)
     }
 
     private func line(
-        rank: some View, name: some View, host: some View, cost: some View, tokens: some View
+        rank: some View, name: some View, host: some View, cost: some View, tokens: some View, disclosure: Bool
     ) -> some View {
         HStack(spacing: 12) {
             rank.frame(width: 18, alignment: .leading)
@@ -104,8 +121,16 @@ struct AgentUsageBreakdownTable: View, Equatable {
             if showsHost {
                 host.lineLimit(1).frame(width: 120, alignment: .leading)
             }
-            cost.lineLimit(1).frame(width: 96, alignment: .trailing)
+            cost.lineLimit(1).fixedSize().frame(minWidth: 96, alignment: .trailing)
             tokens.lineLimit(1).frame(width: 56, alignment: .trailing)
+            if showsDisclosure {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .opacity(disclosure ? 1 : 0)
+                    .frame(width: 10)
+                    .accessibilityHidden(true)
+            }
         }
         .monospacedDigit()
     }
@@ -164,6 +189,9 @@ struct AgentUsageBreakdownTablePlaceholder: View {
             }
             cost.lineLimit(1).frame(width: 96, alignment: .trailing)
             tokens.lineLimit(1).frame(width: 56, alignment: .trailing)
+            if kind == .directories {
+                Color.clear.frame(width: 10)
+            }
         }
         .monospacedDigit()
     }
@@ -191,9 +219,11 @@ struct AgentUsageLimitsStrip: View {
                 Button("Details", action: showDetails)
             }
             if !isLoading, let cards = Self.accountCards(activeEntries) {
-                let refreshing = activeEntries.first?.reading.isRefreshingLimits ?? false
+                let firstEntry = activeEntries.first
                 AgentUsageTwoColumns(items: cards) { card in
-                    readingCard(card, isRefreshing: refreshing)
+                    readingCard(
+                        card,
+                        isRefreshing: firstEntry?.reading.isRefreshingLimits(for: card.program) ?? false)
                 }
             } else if activeEntries.isEmpty {
                 Button(action: showDetails) {
@@ -241,7 +271,7 @@ struct AgentUsageLimitsStrip: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(entry.name, systemImage: "desktopcomputer")
                 .font(.headline)
-            if isLoading || (entry.isConnected && entry.store.isInitialLoading) {
+            if isLoading || (entry.isConnected && entry.store.isInitialLoading && !entry.store.hasReadyLimits) {
                 ForEach(0..<2, id: \.self) { _ in
                     Divider()
                     placeholderRow
@@ -251,7 +281,9 @@ struct AgentUsageLimitsStrip: View {
                     Divider()
                     HStack(alignment: .top, spacing: 12) {
                         name(reading)
-                        readingContent(reading, isRefreshing: entry.reading.isRefreshingLimits)
+                        readingContent(
+                            reading,
+                            isRefreshing: entry.reading.isRefreshingLimits(for: reading.program))
                     }
                 }
             } else {
@@ -386,7 +418,7 @@ struct AgentUsageLimitsPage: View {
 
     @ViewBuilder
     private func hostLimits(_ entry: AgentUsageHostEntry) -> some View {
-        if entry.isConnected && entry.store.isInitialLoading {
+        if entry.isConnected && entry.store.isInitialLoading && !entry.store.hasReadyLimits {
             HStack(alignment: .top, spacing: 30) {
                 VStack(alignment: .leading, spacing: 16) {
                     loadingLimitsCard
@@ -430,7 +462,7 @@ struct AgentUsageLimitsPage: View {
         if case .limits(_, let program, _, _) = card, card.isOff {
             AgentUsageLimitsOffLink(program: program, hostID: entry.id, isCard: true)
         } else {
-            readingCard(card, isRefreshing: entry.reading.isRefreshingLimits)
+            readingCard(card, isRefreshing: entry.reading.isRefreshingLimits(for: card.program))
         }
     }
 
@@ -507,7 +539,7 @@ struct AgentUsageLimitsPage: View {
     }
 
     private func tokenUsageCard(_ entry: AgentUsageHostEntry) -> some View {
-        let scope = AgentUsageScope(readings: [entry.reading])
+        let scope = AgentUsageScope.cached(for: [entry.reading])
         let total = scope.total(.last30Days)
         return HStack(alignment: .top, spacing: 14) {
             Image(systemName: "chart.bar.xaxis").foregroundStyle(.secondary)
