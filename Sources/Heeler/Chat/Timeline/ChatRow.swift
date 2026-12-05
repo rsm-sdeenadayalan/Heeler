@@ -37,6 +37,7 @@ struct ChatPendingEcho: Identifiable, Equatable, Sendable {
     enum State: Equatable, Sendable {
         case sending
         case sent
+        case queued
         /// Sent a while ago, and the transcript still does not show it.
         case unconfirmed
         /// A herdr-core step got no answer, so it may or may not have reached
@@ -397,6 +398,20 @@ struct ChatRow: Identifiable, Sendable {
             }
         guard let text, !text.isEmpty else { return nil }
         return text
+    }
+
+    var selectsTextInPlace: Bool {
+        guard copyText != nil else { return false }
+        switch content {
+        case .user(let message): return message.queuedShellCommand == nil
+        case .assistant, .plan: return true
+        case .pending(let echo): return !ChatRow.isShellCommand(echo.text)
+        default: return false
+        }
+    }
+
+    static func isShellCommand(_ text: String) -> Bool {
+        text.hasPrefix("!") && text.count > 1
     }
 }
 
