@@ -1515,6 +1515,7 @@ package final class ConsoleStore {
         }
         composer.offersStopWhileBlocked = catalog.first(where: { $0.id == hostID })?.serverKind == .tmux
         composer.isConnectionAvailable = isHostReadyForInput(hostID)
+        composer.isConnectionRecovering = connectionRecoveryTitle(for: hostID) != nil
         let paneID = agent.agent.paneID
         let session = AgentComposerSession(
             composer: composer,
@@ -2751,8 +2752,22 @@ package final class ConsoleStore {
     }
 
     /// What a Close Agent dialog opened now asks for.
-    package func closeRequest(for id: ConsoleAgent.ID) -> AgentCloseRequest {
-        isSavedChat(id) ? .removeSavedChat : .closeAgent
+    package func closeRequest(for agent: ConsoleAgent) -> AgentCloseRequest {
+        if isSavedChat(agent.id) { return .removeSavedChat }
+        let live = agents.first { $0.id == agent.id } ?? agent
+        var loss: AgentCloseLoss = []
+        if live.agent.status == .working || live.agent.status == .blocked {
+            loss.insert(.turn)
+        }
+        if !listsConversationsInResume(of: live) {
+            loss.insert(.conversation)
+        }
+        return .closeAgent(losing: loss)
+    }
+
+    private func listsConversationsInResume(of agent: ConsoleAgent) -> Bool {
+        guard let program = ChatProgram(rawValue: agent.agent.kind) else { return false }
+        return capabilities(for: agent.hostID).startsAgents && readsConversations(of: program, on: agent.hostID)
     }
 
     /// Removes a saved Chat entry from this device, which needs no Host and
@@ -3660,6 +3675,10 @@ package final class ConsoleStore {
             let ready = isHostReadyForInput(id.hostID)
             if session.composer.isConnectionAvailable != ready {
                 session.composer.isConnectionAvailable = ready
+            }
+            let recovering = connectionRecoveryTitle(for: id.hostID) != nil
+            if session.composer.isConnectionRecovering != recovering {
+                session.composer.isConnectionRecovering = recovering
             }
         }
         for entry in agentTerminals.entries.values where scopedHostIDs == nil || scopedHostIDs?.contains(entry.agentID.hostID) == true {

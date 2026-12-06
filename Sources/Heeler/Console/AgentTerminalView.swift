@@ -274,7 +274,7 @@ struct AgentTerminalView: View {
     @State private var directKeyboardIntent = DirectInputKeyboardIntent()
     @State private var sharedModals = AgentSurfaceModalState()
     @State private var isConfirmingClose = false
-    @State private var closeRequest = AgentCloseRequest.closeAgent
+    @State private var closeRequest = AgentCloseRequest.closeAgent(losing: [])
     @State private var isShowingWorktree = false
     @State private var worktreeStore: WorktreeDetailStore?
     @State private var worktreeChangesHandoff = WorktreeChangesHandoff()
@@ -968,6 +968,8 @@ struct AgentTerminalView: View {
             addImage: offers.attachments ? { sharedModals.isSelectingPhoto = true } : nil,
             pasteImage: offers.attachments
                 ? { session.pasteClipboard() } : nil,
+            takePhoto: offers.attachments && ComposerCamera.isAvailable
+                ? { sharedModals.isTakingPhoto = true } : nil,
             addFile: offers.attachments ? { sharedModals.isSelectingFile = true } : nil,
             showAttachLinks: { attachLinksOrigin = .composerChip },
             openTerminal: canOpenTerminal
@@ -991,7 +993,12 @@ struct AgentTerminalView: View {
             renameWorkspace: offers.renameWorkspace ? { sharedModals.isRenamingWorkspace = true } : nil,
             closeAgent: offers.close
                 ? {
-                    closeRequest = console.closeRequest(for: agent.id)
+                    let request = console.closeRequest(for: agent)
+                    guard request.asksFirst else {
+                        Task { await performClose() }
+                        return
+                    }
+                    closeRequest = request
                     isConfirmingClose = true
                 } : nil,
             backToConsole: { backToConsole() },
@@ -1186,7 +1193,7 @@ struct AgentTerminalView: View {
                         agentActions: headerAgentActions,
                         surfaceSwitch: chatSurfaceSwitch,
                         title: AgentDetailHeaderTitle(agent),
-                        statusTitle: connectionRecoveryTitle,
+                        status: connectionRecoveryTitle.map { AgentDetailHeaderStatus(title: $0) },
                         controlPlacement: headerControlPlacement)
                     .environment(
                         \.colorScheme,
