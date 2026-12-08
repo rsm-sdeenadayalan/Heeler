@@ -11,6 +11,7 @@ import HeelerCoreTestSupport
 import HeelerChatCoreTestSupport
 import HeelerTransportTestSupport
 import HeelerDomainTestSupport
+import HeelerExtensionCore
 
 /// Console state store (#8) against scripted transports: snapshot-then-delta
 /// sync, Blocked-first sorting, membership resyncs, and snippets — protocol
@@ -23,18 +24,14 @@ struct ConsoleStoreTests {
         initialDelay: .milliseconds(10), multiplier: 2, maxDelay: .milliseconds(50))
 
     /// A store whose session factory routes each Host to its scripted
-    /// transport; unknown Hosts fail the connect. Pins default to an isolated
-    /// suite so leftover `UserDefaults.standard` data cannot reorder the list.
+    /// transport; unknown Hosts fail the connect. Pins use in-memory defaults
+    /// unless supplied, so app preferences cannot reorder the list.
     private func makeStore(
         transports: [Host.ID: ScriptedTransport],
         reconnectPolicy: ReconnectPolicy = Self.fastPolicy,
         pins: PinnedAgentsStore? = nil
     ) -> ConsoleStore {
-        let resolvedPins =
-            pins
-            ?? PinnedAgentsStore(
-                defaults: UserDefaults(suiteName: "hm-console-pins-\(UUID().uuidString)")
-                    ?? .standard)
+        let resolvedPins = pins ?? PinnedAgentsStore(defaults: InMemoryUserDefaults())
         return ConsoleStore(
             snapshotRetryDelay: .milliseconds(10), pins: resolvedPins
         ) { host, subscriptions in
@@ -365,12 +362,6 @@ struct ConsoleStoreTests {
         #expect(store.closesTab(of: alone))
         #expect(!store.closesTab(of: split))
         #expect(!store.closesWorkspaceWithTab(of: split))
-    }
-
-    private func makePinDefaults() throws -> (UserDefaults, cleanup: () -> Void) {
-        let suiteName = "hm-console-pins-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        return (defaults, { defaults.removePersistentDomain(forName: suiteName) })
     }
 
     private func waitUntil(
@@ -1325,8 +1316,7 @@ struct ConsoleStoreTests {
         let transport = ScriptedTransport(snapshot: .fixture(agents: []))
         let console = makeStore(transports: [host.id: transport])
         defer { console.setHosts([]) }
-        let (defaults, cleanup) = try makePinDefaults()
-        defer { cleanup() }
+        let defaults = InMemoryUserDefaults()
         let hostStore = HostStore(defaults: defaults, secrets: InMemorySecretStore())
         try hostStore.add(host)
         let token = APNSDeviceToken(hex: "0a1b2c3d", environment: .sandbox)
@@ -1544,8 +1534,7 @@ struct ConsoleStoreTests {
     }
 
     @Test func togglePinResortsThePublishedListImmediately() async throws {
-        let (defaults, cleanup) = try makePinDefaults()
-        defer { cleanup() }
+        let defaults = InMemoryUserDefaults()
         let pins = PinnedAgentsStore(defaults: defaults)
         let hostA = Host.fixture(name: "alpha", address: "a.example")
         let hostB = Host.fixture(name: "beta", address: "b.example")
@@ -2513,9 +2502,7 @@ struct ConsoleStoreTests {
         let connectGate = ScriptedTransportCallGate()
         let store = ConsoleStore(
             snapshotRetryDelay: .milliseconds(10),
-            pins: PinnedAgentsStore(
-                defaults: UserDefaults(suiteName: "hm-console-pins-\(UUID().uuidString)")
-                    ?? .standard)
+            pins: PinnedAgentsStore(defaults: InMemoryUserDefaults())
         ) { host, subscriptions in
             EventsSession(
                 subscriptions: subscriptions,
@@ -3873,7 +3860,14 @@ struct ConsoleStoreTests {
         store.setHosts([host])
         await store.resume()
         try await waitUntil("the first transport should connect") {
-            store.hostStatuses[host.id] == .connected
+            let subscribedToPane =
+                await first.capturedSubscriptions.last?.contains {
+                    if case .pane(_, paneID: "w1:p1") = $0 { true } else { false }
+                } == true
+            return store.hostStatuses[host.id] == .connected
+                && store.isHostReadyForInput(host.id)
+                && store.agents.count == 1
+                && subscribedToPane
         }
         #expect(store.hostConnectionGenerations[host.id] == 0)
 
@@ -3881,12 +3875,10 @@ struct ConsoleStoreTests {
         // `isConnected` flips false, so the reconnect must replace the
         // Transport instead of resubscribing on it.
         try await first.close()
-        try await waitUntil("the replacement transport should connect") {
+        try await waitUntil("the replacement transport should connect and advance the projected generation") {
             let resubscribed = await second.capturedSubscriptions.isEmpty == false
-            return resubscribed && store.hostStatuses[host.id] == .connected
-        }
-        try await waitUntil("the projected generation should advance") {
-            store.hostConnectionGenerations[host.id] == 1
+            return resubscribed && store.hostConnectionGenerations[host.id] == 1
+                && store.hostStatuses[host.id] == .connected
         }
 
         store.setHosts([])
@@ -4219,6 +4211,53 @@ struct ConsoleStoreTests {
                 && prefetchedSecond
         }
         #expect(await transport.changesReadRequests.count == 1)
+    }
+
+    @Test func hostRemovalClearsEntireHostRuntimeStateAtomically() async throws {
+        let host = Host.fixture()
+        let transport = ScriptedTransport(
+            snapshot: .fixture(
+                agents: [.fixture(paneID: "w1:p1", workspaceID: "w1")],
+                workspaces: [.fixture(workspaceID: "w1", label: "Proj")]
+            )
+        )
+        let store = makeStore(transports: [host.id: transport])
+
+        store.setHosts([host])
+        await store.resume()
+        try await waitUntil("host runtime state populated") {
+            guard let state = store.hostRuntimeStates[host.id] else { return false }
+            return state.status == .connected
+                && state.snapshotPhase == .ready
+                && state.workspaces?.map(\.id) == ["w1"]
+                && state.capabilities != nil
+                && state.connectionGeneration != nil
+        }
+
+        let removedGate = store.gitExecGate(for: host.id)
+        store.setHosts([])
+
+        #expect(store.hostRuntimeStates[host.id] == nil)
+        #expect(store.hostStatuses[host.id] == nil)
+        #expect(store.hostStandingFailures[host.id] == nil)
+        #expect(store.hostLatencies[host.id] == nil)
+        #expect(!store.hostsCheckingConnection.contains(host.id))
+        #expect(store.hostRouteIDs[host.id] == nil)
+        #expect(store.hostSyncErrors[host.id] == nil)
+        #expect(store.hostCoreEnvironmentNotices[host.id] == nil)
+        #expect(store.hostConnectionGenerations[host.id] == nil)
+        #expect(!store.hostsAwaitingSnapshot.contains(host.id))
+        #expect(!store.hostsAwaitingFreshSnapshot.contains(host.id))
+        #expect(store.workspacesByHost[host.id] == nil)
+        #expect(store.workspaceFallbackDirectories[host.id] == nil)
+        #expect(store.hostPlatforms[host.id] == nil)
+        #expect(store.hostDesktopAppNaming[host.id] == nil)
+        #expect(store.hostCoreKernels[host.id] == nil)
+        #expect(store.hostCores[host.id] == nil)
+        #expect(store.hostCapabilities[host.id] == nil)
+        #expect(!store.recoveryGraceHostIDs.contains(host.id))
+        #expect(store.savedWorkspaceStructures[host.id] == nil)
+        #expect(store.gitExecGate(for: host.id) !== removedGate)
     }
 }
 

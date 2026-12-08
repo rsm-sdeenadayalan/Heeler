@@ -1,4 +1,6 @@
 import SwiftUI
+import HeelerCore
+import HeelerDomain
 
 struct ResumeConversationView: View {
     static let title = String(localized: "Resume Conversation")
@@ -46,7 +48,7 @@ struct ResumeConversationView: View {
         .task(id: store.detailsKey) { await store.loadDetails() }
         .task(id: store.selectedHostConnection) { await store.recheckUnavailableServers() }
         .task(id: store.platformKey) { await store.checkPlatform() }
-        .task(id: store.searchesUntitled) { await store.readUntitledTitles() }
+        .task(id: store.untitledSearchKey) { await store.readUntitledTitles() }
         .onChange(of: store.resumeState) {
             if case .started(let id) = store.resumeState {
                 dismiss()
@@ -97,7 +99,7 @@ struct ResumeConversationView: View {
             Section {
                 ForEach(group.conversations) { listed in
                     row(listed)
-                        .task(id: listed.id) { await store.readTitle(of: listed) }
+                        .task(id: listed) { await store.readTitle(of: listed) }
                 }
             } header: {
                 ResumeGroupHeader(group: group, store: store)

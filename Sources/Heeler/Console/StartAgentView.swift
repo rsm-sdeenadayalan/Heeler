@@ -1,4 +1,6 @@
 import SwiftUI
+import HeelerCore
+import HeelerDomain
 import UIKit
 
 /// The new-agent sheet (#12, User Story 8): pick a Host and a launch target
@@ -48,6 +50,7 @@ struct StartAgentView: View {
                 existingAgentNames: { console.takenAgentNames(on: $0) },
                 discoverAgentKinds: { try await console.availableAgentKinds(on: $0) },
                 discoverTemplates: { try await console.availableTemplates(on: $0) },
+                knownAgents: { console.detectedAgents(on: $0) },
                 startTemplate: { try await console.startTemplate($0, on: $1) },
                 remoteHome: { try await console.remoteHomeDirectory(on: $0) },
                 start: { params, destination, hostID in
@@ -301,7 +304,7 @@ struct StartAgentView: View {
                             Text("Agent")
                             Spacer()
                             if offersDetectAgain {
-                                Button("Detect Again") { Task { await store.discoverAgents() } }
+                                Button("Detect Again") { Task { await store.detectAgentsAgain() } }
                                     .textCase(nil)
                                     .disabled(isDetecting)
                             }
@@ -450,7 +453,7 @@ struct StartAgentView: View {
 
     private var isDetecting: Bool {
         if case .loading = store.agentDiscoveryState { return true }
-        return store.isStartingTemplate
+        return store.isRefreshingAgents || store.isStartingTemplate
     }
 
     private func serverUnavailableSection(_ notice: LaunchServerNotice) -> some View {
