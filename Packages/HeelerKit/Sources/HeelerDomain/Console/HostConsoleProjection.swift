@@ -1108,6 +1108,8 @@ package final class HostConsoleProjection: ConsoleHostProjection {
                 requestGeneration: requestGeneration)
             await session.updateSubscriptions(
                 Self.subscriptions(paneIDs: agentsByPane.keys, protocolVersion: snapshot.protocolVersion))
+            let session = session
+            Task { await session.redialIfHostHomeMoved() }
         } catch {
             guard
                 !hasEnded,
@@ -1325,8 +1327,10 @@ package final class HostConsoleProjection: ConsoleHostProjection {
     package static func subscriptions(
         paneIDs: some Sequence<String>, protocolVersion: Int? = nil
     ) -> [EventSubscription] {
-        // The first subscription precedes session.snapshot. Only opt into
-        // protocol-19 events after this connection reports support.
+        // A Host's first subscription precedes session.snapshot. Only opt
+        // into protocol-19 events after a connection reports support. The
+        // session offers the resulting set once to each later connection, and
+        // falls back to this baseline when the Host refuses it.
         snapshotChangeKinds.filter {
             $0 != .workspaceReordered || (protocolVersion ?? 0) >= 19
         }.map(EventSubscription.global)

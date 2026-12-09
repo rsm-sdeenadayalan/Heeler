@@ -247,6 +247,8 @@ package protocol Transport: HostServices, HostNotificationFiles, AmpChatHost {
     /// re-establish it" from this flag.
     var isConnected: Bool { get async }
 
+    func homeMovedSinceRemembered() async -> Bool
+
     /// Tears the connection down explicitly, ending every channel it
     /// carries. Terminal: a closed Transport is not reusable.
     func close() async throws
@@ -262,6 +264,8 @@ package extension Transport {
     func abandon() async {
         try? await close()
     }
+
+    func homeMovedSinceRemembered() async -> Bool { false }
 
     func ping(timeout: Duration) async throws -> ServerInfo {
         try await ping()
@@ -1078,7 +1082,7 @@ package struct Agent: Sendable, Equatable {
 /// Where the herdr API socket lives on a Host. Home-relative locations are
 /// resolved against the remote home directory, which the Transport resolves
 /// over exec once per Host and caches.
-package enum HerdrSocketLocation: Sendable, Equatable {
+package enum HerdrSocketLocation: Sendable, Hashable {
     /// The default herdr session: `~/.config/herdr/herdr.sock`.
     case defaultSession
     /// A named session: `~/.config/herdr/sessions/<name>/herdr.sock`.
