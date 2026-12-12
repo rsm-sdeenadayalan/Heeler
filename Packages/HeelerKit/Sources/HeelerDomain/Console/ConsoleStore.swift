@@ -1707,6 +1707,20 @@ package final class ConsoleStore {
         try await projection(for: hostID).remoteHomeDirectory()
     }
 
+    /// Saves New Agent's long first prompt in private Host temporary storage,
+    /// as an attached file is saved, and returns its path there.
+    package func stagePrompt(_ prompt: String, on hostID: Host.ID) async throws -> String {
+        let data = Data(prompt.utf8)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).md")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = PreparedFile(
+            fileURL: url, fileExtension: "md", byteCount: Int64(data.count), pickedName: "prompt.md")
+        return try await projection(for: hostID).withHostServices { services in
+            try await services.stageFile(file) { _ in }.path
+        }
+    }
+
     /// Lists one absolute remote path's subdirectories for the New Workspace
     /// directory browser (#280).
     package func listRemoteDirectories(at path: String, on hostID: Host.ID) async throws -> RemoteDirectoryListing {
@@ -3937,6 +3951,10 @@ package final class ConsoleStore {
     package func requestRebuildForBench() {
         scheduleRebuild()
     }
+
+    package func flushRebuildForBench() {
+        flushScheduledRebuild()
+    }
     #endif
 
     private func scheduleRebuild(hostID: Host.ID? = nil) {
@@ -4028,7 +4046,10 @@ package final class ConsoleStore {
         }
         let previousConnected = previousStatuses.mapValues { $0 == .connected }
         let previousWidgetReadable = Dictionary(
-            uniqueKeysWithValues: current.map { ($0.host.id, canReadUsageForWidgets($0.host.id)) })
+            uniqueKeysWithValues: current.map {
+                let id = $0.host.id
+                return (id, canReadUsageForWidgets(id, status: previousStatuses[id]))
+            })
         _ = updateHostFacet(
             \.status, notifying: \.hostStatuses,
             from: nextStatuses.mapValues(Optional.some), defaultValue: nil)
@@ -4039,7 +4060,10 @@ package final class ConsoleStore {
         }
         let nextConnected = nextStatuses.mapValues { $0 == .connected }
         let nextWidgetReadable = Dictionary(
-            uniqueKeysWithValues: current.map { ($0.host.id, canReadUsageForWidgets($0.host.id)) })
+            uniqueKeysWithValues: current.map {
+                let id = $0.host.id
+                return (id, canReadUsageForWidgets(id, status: nextStatuses[id]))
+            })
         if nextConnected != previousConnected {
             publishUsageWidgets()
             publishedUsageWidgetsInRebuild = true
@@ -4839,7 +4863,12 @@ package final class ConsoleStore {
     }
 
     private func canReadUsageForWidgets(_ id: Host.ID) -> Bool {
-        switch hostStatuses[id] {
+        PerfTrace.count("console.widget-status-map")
+        return canReadUsageForWidgets(id, status: hostStatuses[id])
+    }
+
+    private func canReadUsageForWidgets(_ id: Host.ID, status: EventsSessionStatus?) -> Bool {
+        switch status {
         case .connected:
             true
         case .reconnecting(_, _, .herdrCoreNotRunning), .failed(.hostFeatureUnavailable):
